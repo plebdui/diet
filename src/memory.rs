@@ -136,14 +136,21 @@ fn cache() -> &'static Cache {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// long-term notes (auto-recall source)
 pub fn all_notes(cfg: &Config) -> Vec<Note> {
-    let dir = cfg.mem_dir();
-    let _ = fs::create_dir_all(&dir);
+    notes_in(cfg, &cfg.mem_dir())
+}
+// short-term / working notes (read on demand only)
+pub fn st_notes(cfg: &Config) -> Vec<Note> {
+    notes_in(cfg, &cfg.st_dir())
+}
+fn notes_in(_cfg: &Config, dir: &Path) -> Vec<Note> {
+    let _ = fs::create_dir_all(dir);
     let skip = ["_index.md", "catalog.md", "Rules.md", &format!("{HUB_TITLE}.md")]
         .map(|s| s.to_string());
     let mut out = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
-    let entries = match fs::read_dir(&dir) {
+    let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return out,
     };
@@ -178,8 +185,10 @@ pub fn all_notes(cfg: &Config) -> Vec<Note> {
 pub fn find<'a>(cfg: &Config, title: &str) -> Option<Note> {
     let want = slug(title);
     let tl = title.trim().to_lowercase();
+    // search long-term first, then short-term, so memory_read reaches both vaults
     all_notes(cfg)
         .into_iter()
+        .chain(st_notes(cfg))
         .find(|n| n.slug == want || n.title.to_lowercase() == tl)
 }
 
@@ -330,8 +339,8 @@ pub fn write_note(
 // is lost: it lands in the Obsidian vault and the agent can memory_read it back.
 // Excluded from auto-recall (see search_notes) so it doesn't crowd the window.
 pub fn offload_working(cfg: &Config, content: &str) -> String {
-    let path = cfg.mem_dir().join(format!("{}.md", fname(WORKING_TITLE)));
-    let _ = fs::create_dir_all(cfg.mem_dir());
+    let path = cfg.st_dir().join(format!("{}.md", fname(WORKING_TITLE)));
+    let _ = fs::create_dir_all(cfg.st_dir());
     let snippet: String = content.chars().take(8000).collect();
     let entry = format!("\n\n_{}_\n```\n{}\n```\n", today(), snippet);
     if path.exists() {
@@ -342,7 +351,7 @@ pub fn offload_working(cfg: &Config, content: &str) -> String {
         }
     }
     let intro = "Auto-saved context trimmed to keep the window small. Read only if you need an earlier tool output.";
-    write_note(cfg, WORKING_TITLE, &format!("{intro}{entry}"), "working", None, WORKING_CAT, "", None);
+    write_note(cfg, WORKING_TITLE, &format!("{intro}{entry}"), "working", None, WORKING_CAT, "", Some(&path));
     WORKING_TITLE.to_string()
 }
 

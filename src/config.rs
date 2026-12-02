@@ -22,8 +22,13 @@ impl Config {
         Config { api, model, vault, share }
     }
 
+    // long-term vault: curated durable notes, auto-recalled at each turn
     pub fn mem_dir(&self) -> PathBuf {
         self.vault.join("orplecode-memory")
+    }
+    // short-term vault: session/working memory and offloaded context, read on demand
+    pub fn st_dir(&self) -> PathBuf {
+        self.vault.join("orplecode-short-term")
     }
     pub fn health_url(&self) -> String {
         format!("{}/health", self.api.trim_end_matches("/v1"))
