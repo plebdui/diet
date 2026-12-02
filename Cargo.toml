@@ -6,7 +6,7 @@ description = "Native terminal coding agent for a local llama.cpp server, with O
 license = "MIT"
 
 [[bin]]
-name = "orplecode"
+name = "orple"
 path = "src/main.rs"
 
 [dependencies]

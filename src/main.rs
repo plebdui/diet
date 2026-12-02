@@ -133,11 +133,11 @@ fn main() {
         "run" => {
             let prompt = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
             if prompt.trim().is_empty() {
-                eprintln!("usage: orplecode run \"<prompt>\"");
+                eprintln!("usage: orple run \"<prompt>\"");
                 std::process::exit(2);
             }
             if !health(&cfg) {
-                eprintln!("server not up — start it with `orplecode serve`");
+                eprintln!("server not up — start it with `orple serve`");
                 std::process::exit(1);
             }
             memory::write_index(&cfg);
@@ -151,7 +151,7 @@ fn main() {
                 println!("up on :8080");
             } else {
                 match spawn_server(&cfg) {
-                    Ok(pid) => println!("server starting (pid {pid}) — model loads in ~1-2 min; check: orplecode status"),
+                    Ok(pid) => println!("server starting (pid {pid}) — model loads in ~1-2 min; check: orple status"),
                     Err(e) => eprintln!("failed to start server: {e}"),
                 }
             }

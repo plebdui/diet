@@ -25,9 +25,9 @@ cargo build --release
 ## Run
 
 ```
-orplecode serve      # start the llama-server backend
-orplecode            # launch the TUI (also starts the server if down)
-orplecode status | stop | logs
+orple serve      # start the llama-server backend
+orple            # launch the TUI (also starts the server if down)
+orple status | stop | logs
 ```
 
 ### Config (env)

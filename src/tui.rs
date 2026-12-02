@@ -465,7 +465,7 @@ pub fn run(cfg: Config) -> io::Result<()> {
         .map(|r| r.status().is_success())
         .unwrap_or(false);
     if !ok {
-        eprintln!("orplecode: server not reachable at {} — start it with `orplecode serve`", cfg.api);
+        eprintln!("orplecode: server not reachable at {} — start it with `orple serve`", cfg.api);
         return Ok(());
     }
     memory::write_index(&cfg);
