@@ -244,12 +244,18 @@ pub fn find_similar(cfg: &Config, title: &str, content: &str) -> Option<(Note, &
 // ---------- ranked search ----------
 pub fn search_notes(cfg: &Config, query: &str, limit: usize) -> Vec<Note> {
     let raw = query.to_lowercase();
+    // Keep only meaningful query terms: 3+ chars and not a common stopword.
+    // Short/common words ("is", "the", "on") otherwise match any prose body and
+    // make an unrelated note surface on every prompt.
     let terms: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() > 1)
+        .filter(|t| t.len() >= 3 && !is_stopword(t))
         .map(|t| t.to_string())
         .collect();
-    let terms = if terms.is_empty() { vec![raw.clone()] } else { terms };
+    // No content words at all → recall nothing rather than everything.
+    if terms.is_empty() {
+        return Vec::new();
+    }
     let mut scored: Vec<(i64, String, Note)> = Vec::new();
     for n in all_notes(cfg) {
         if n.category == WORKING_CAT {
@@ -259,24 +265,55 @@ pub fn search_notes(cfg: &Config, query: &str, limit: usize) -> Vec<Note> {
         let tagcat = format!("{} {}", n.tags, n.category).to_lowercase();
         let body = n.body.to_lowercase();
         let mut score = 0i64;
+        let mut matched = 0i64; // distinct query terms this note hit
         for t in &terms {
+            let mut hit = false;
             if title.contains(t) {
                 score += 5;
+                hit = true;
             }
             if tagcat.contains(t) {
                 score += 2;
+                hit = true;
             }
-            score += body.matches(t.as_str()).count() as i64;
+            if body.contains(t.as_str()) {
+                // count occurrences, but cap so one prose-heavy note can't dominate
+                score += body.matches(t.as_str()).count().min(3) as i64;
+                hit = true;
+            }
+            if hit {
+                matched += 1;
+            }
         }
-        if title.contains(&raw) || body.contains(&raw) {
+        if title.contains(&raw) {
             score += 3;
         }
-        if score > 0 {
+        // Relevance floor: a title/tag hit, or at least two distinct content
+        // words matched. A single incidental body word is not enough to inject.
+        let strong = term_in(&terms, &title) || term_in(&terms, &tagcat);
+        if (strong && score > 0) || matched >= 2 {
             scored.push((score, n.updated.clone(), n));
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     scored.into_iter().take(limit).map(|(_, _, n)| n).collect()
+}
+
+fn term_in(terms: &[String], hay: &str) -> bool {
+    terms.iter().any(|t| hay.contains(t.as_str()))
+}
+
+fn is_stopword(t: &str) -> bool {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "are", "but", "not", "you", "all", "any", "can",
+        "had", "has", "have", "was", "were", "with", "that", "this", "then",
+        "they", "them", "there", "here", "what", "when", "why", "how", "who",
+        "its", "it's", "your", "our", "out", "off", "did", "does", "done",
+        "get", "got", "into", "from", "just", "like", "now", "new", "use",
+        "using", "used", "still", "been", "being", "would", "could", "should",
+        "about", "which", "where", "while", "than", "too", "very", "also",
+    ];
+    STOP.contains(&t)
 }
 
 // ---------- writing ----------
