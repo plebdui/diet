@@ -46,7 +46,7 @@ fn spawn_server(_cfg: &Config) -> std::io::Result<u32> {
     let host = env_or("ORPLECODE_HOST", "127.0.0.1");
     let port = env_or("ORPLECODE_PORT", "8080");
     let cpu_moe = env_or("ORPLECODE_CPU_MOE", "40");
-    let ctx = env_or("ORPLECODE_CTX", "32768");
+    let ctx = env_or("ORPLECODE_CTX", "24576");
     let threads = env_or("ORPLECODE_THREADS", "8");
     let log = fs::File::create(logfile())?;
     let log_err = log.try_clone()?;
@@ -130,6 +130,19 @@ fn main() {
             println!("{}", if health(&cfg) { "up on :8080" } else { "down" });
         }
         "stop" => stop_server(&cfg),
+        "run" => {
+            let prompt = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
+            if prompt.trim().is_empty() {
+                eprintln!("usage: orplecode run \"<prompt>\"");
+                std::process::exit(2);
+            }
+            if !health(&cfg) {
+                eprintln!("server not up — start it with `orplecode serve`");
+                std::process::exit(1);
+            }
+            memory::write_index(&cfg);
+            std::process::exit(agent::run_once(&cfg, &prompt));
+        }
         "logs" => {
             let _ = Command::new("tail").arg("-f").arg(logfile()).status();
         }

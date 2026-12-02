@@ -1,15 +1,18 @@
 use crate::config::Config;
+use crate::memory;
 use crate::tools;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
 pub type Shared = Arc<Mutex<Vec<Value>>>;
 
 const MAX_TOOL_ROUNDS: usize = 40;
-const COMPACT_AT: usize = (0.75 * 32768.0) as usize;
+const CTX_WINDOW: usize = 24576;
+const COMPACT_AT: usize = (0.75 * CTX_WINDOW as f64) as usize;
+const KEEP_RECENT_TOOLS: usize = 4; // newest tool outputs kept full; older ones stubbed
 
 pub enum Ev {
     Text(String),
@@ -32,6 +35,39 @@ fn est_tokens(messages: &[Value]) -> i64 {
     serde_json::to_string(messages).map(|s| (s.len() / 4) as i64).unwrap_or(0)
 }
 
+// Within a single turn the tool loop keeps appending tool outputs (file reads,
+// command output) and never compacts, so a big file read twice can overflow the
+// context -> server 500. Stub out the OLDEST tool outputs, keeping the most recent
+// ones full (the current file view) and preserving tool_call/result pairing.
+fn trim_history(cfg: &Config, msgs: &Shared) {
+    let mut g = msgs.lock().unwrap();
+    if est_tokens(&g) < COMPACT_AT as i64 {
+        return;
+    }
+    let tool_idx: Vec<usize> = g
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"].as_str() == Some("tool"))
+        .map(|(i, _)| i)
+        .collect();
+    if tool_idx.len() <= KEEP_RECENT_TOOLS {
+        return;
+    }
+    for &i in &tool_idx[..tool_idx.len() - KEEP_RECENT_TOOLS] {
+        let content = match g[i]["content"].as_str() {
+            Some(c) if c.len() > 80 && !c.starts_with('[') => c.to_string(),
+            _ => continue,
+        };
+        let title = memory::offload_working(cfg, &content);
+        g[i]["content"] = json!(format!(
+            "[earlier output saved to memory \"{title}\" to keep context small — memory_read it if you need it again]"
+        ));
+        if est_tokens(&g) < COMPACT_AT as i64 {
+            break;
+        }
+    }
+}
+
 fn stream_turn(
     cfg: &Config,
     client: &reqwest::blocking::Client,
@@ -47,11 +83,21 @@ fn stream_turn(
         "stream": true,
         "temperature": 0.2
     });
-    let resp = client
-        .post(cfg.chat_url())
-        .json(&payload)
-        .send()
-        .map_err(|e| e.to_string())?;
+    // Retry transient transport errors (stale/closed keep-alive, server busy).
+    let mut attempt = 0;
+    let resp = loop {
+        match client.post(cfg.chat_url()).json(&payload).send() {
+            Ok(r) => break r,
+            // Another client may be holding the single llama.cpp slot; wait it out
+            // (up to ~20s of backoff) instead of surfacing a transport error.
+            Err(_) if attempt < 8 => {
+                let ms = std::cmp::min(3000u64, 250u64 << attempt);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                attempt += 1;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
     if !resp.status().is_success() {
         return Err(format!("server returned {}", resp.status()));
     }
@@ -173,9 +219,10 @@ fn maybe_compact(cfg: &Config, client: &reqwest::blocking::Client, msgs: &Shared
 }
 
 pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
-    let client = reqwest::blocking::Client::new();
+    let client = Config::client();
     maybe_compact(&cfg, &client, &msgs, &tx);
     for _ in 0..MAX_TOOL_ROUNDS {
+        trim_history(&cfg, &msgs);
         let snapshot = msgs.lock().unwrap().clone();
         let (content, calls) = match stream_turn(&cfg, &client, &snapshot, &tools, &tx) {
             Ok(r) => r,
@@ -215,4 +262,42 @@ pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
     }
     let _ = tx.send(Ev::Error("stopped: too many tool rounds".into()));
     let _ = tx.send(Ev::TurnDone);
+}
+
+// Non-interactive single turn: `orplecode run "<prompt>"`. Prints the reply to
+// stdout and tool/error activity to stderr; exit code 1 if the turn errored.
+pub fn run_once(cfg: &Config, prompt: &str) -> i32 {
+    use std::io::Write;
+    let sys = tools::system_prompt(cfg);
+    let mut init = vec![json!({"role":"system","content":sys})];
+    let hits = memory::search_notes(cfg, prompt, 2);
+    if !hits.is_empty() {
+        let mut block = String::from("⟪relevant memory⟫ for this task:\n\n");
+        for n in &hits {
+            let b: String = n.body.chars().take(1500).collect();
+            block.push_str(&format!("## {}\n{}\n\n", n.title, b));
+        }
+        init.push(json!({"role":"system","content":block}));
+    }
+    init.push(json!({"role":"user","content":prompt}));
+    let msgs: Shared = Arc::new(Mutex::new(init));
+    let tools_v = tools::build_tools();
+    let (tx, rx) = channel();
+    let cfg2 = cfg.clone();
+    let worker = std::thread::spawn(move || run_agent(cfg2, msgs, tools_v, tx));
+    let mut had_error = false;
+    let mut out = std::io::stdout();
+    for ev in rx {
+        match ev {
+            Ev::Text(t) => { print!("{t}"); let _ = out.flush(); }
+            Ev::Tool(label) => eprintln!("\n⚙ {label}"),
+            Ev::Error(e) => { eprintln!("\n! {e}"); had_error = true; }
+            Ev::Compacting => eprintln!("\n⟳ compacting…"),
+            Ev::TurnDone => break,
+            _ => {}
+        }
+    }
+    let _ = worker.join();
+    println!();
+    if had_error { 1 } else { 0 }
 }

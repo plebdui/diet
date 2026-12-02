@@ -6,6 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const HUB_TITLE: &str = "Memory Map";
+pub const WORKING_TITLE: &str = "Session Working Memory";
+pub const WORKING_CAT: &str = "Session Working Memory";
 
 #[derive(Clone)]
 pub struct Note {
@@ -241,6 +243,9 @@ pub fn search_notes(cfg: &Config, query: &str, limit: usize) -> Vec<Note> {
     let terms = if terms.is_empty() { vec![raw.clone()] } else { terms };
     let mut scored: Vec<(i64, String, Note)> = Vec::new();
     for n in all_notes(cfg) {
+        if n.category == WORKING_CAT {
+            continue; // session working memory is recall-on-demand, not auto-injected
+        }
         let title = n.title.to_lowercase();
         let tagcat = format!("{} {}", n.tags, n.category).to_lowercase();
         let body = n.body.to_lowercase();
@@ -318,6 +323,27 @@ pub fn write_note(
     let _ = fs::create_dir_all(cfg.mem_dir());
     let _ = fs::write(&path, out);
     path
+}
+
+// ---------- session working memory (compaction target) ----------
+// Trimmed-out context is parked here so the live window stays small but nothing
+// is lost: it lands in the Obsidian vault and the agent can memory_read it back.
+// Excluded from auto-recall (see search_notes) so it doesn't crowd the window.
+pub fn offload_working(cfg: &Config, content: &str) -> String {
+    let path = cfg.mem_dir().join(format!("{}.md", fname(WORKING_TITLE)));
+    let _ = fs::create_dir_all(cfg.mem_dir());
+    let snippet: String = content.chars().take(8000).collect();
+    let entry = format!("\n\n_{}_\n```\n{}\n```\n", today(), snippet);
+    if path.exists() {
+        if let Ok(mut existing) = fs::read_to_string(&path) {
+            existing.push_str(&entry);
+            let _ = fs::write(&path, existing);
+            return WORKING_TITLE.to_string();
+        }
+    }
+    let intro = "Auto-saved context trimmed to keep the window small. Read only if you need an earlier tool output.";
+    write_note(cfg, WORKING_TITLE, &format!("{intro}{entry}"), "working", None, WORKING_CAT, "", None);
+    WORKING_TITLE.to_string()
 }
 
 // ---------- tool ops ----------

@@ -7,7 +7,10 @@ use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute, queue,
     style::{Color, Print, ResetColor, SetForegroundColor},
-    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate,
+        EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use serde_json::{json, Value};
 use std::io::{self, Stdout, Write};
@@ -278,7 +281,9 @@ impl State {
     fn render(&self, out: &mut Stdout) -> io::Result<()> {
         let (w, h) = terminal::size()?;
         let (w, h) = (w as usize, h as usize);
-        queue!(out, Clear(ClearType::All))?;
+        // Atomic frame: terminal buffers the whole repaint and swaps it in one go,
+        // and the cursor stays hidden so it doesn't skip across the screen mid-paint.
+        queue!(out, BeginSynchronizedUpdate, cursor::Hide, Clear(ClearType::All))?;
 
         // title bar
         put(out, 0, 0, " orplecode ", VIOLET, true)?;
@@ -287,7 +292,7 @@ impl State {
         if self.tps > 0.0 {
             stats.push(format!("{:.0} tok/s", self.tps));
         }
-        stats.push(format!("ctx {:.1}k/32k", self.ctx_tokens as f64 / 1000.0));
+        stats.push(format!("ctx {:.1}k/24k", self.ctx_tokens as f64 / 1000.0));
         let stat = format!("{} ", stats.join(" · "));
         if stat.chars().count() + 14 < w {
             let col = w - stat.chars().count() - 1;
@@ -349,7 +354,12 @@ impl State {
         // cursor into input box
         let inner = w.saturating_sub(4);
         let curx = 2 + self.input.chars().count().min(inner);
-        queue!(out, cursor::MoveTo(curx.min(w - 2) as u16, (in_top + 1) as u16))?;
+        queue!(
+            out,
+            cursor::MoveTo(curx.min(w - 2) as u16, (in_top + 1) as u16),
+            cursor::Show,
+            EndSynchronizedUpdate
+        )?;
         out.flush()?;
         Ok(())
     }
@@ -447,7 +457,7 @@ fn put(out: &mut Stdout, col: usize, row: usize, text: &str, color: Color, _bold
 }
 
 pub fn run(cfg: Config) -> io::Result<()> {
-    let client = reqwest::blocking::Client::new();
+    let client = Config::client();
     let ok = client
         .get(cfg.health_url())
         .timeout(Duration::from_secs(3))

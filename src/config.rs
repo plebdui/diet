@@ -31,4 +31,14 @@ impl Config {
     pub fn chat_url(&self) -> String {
         format!("{}/chat/completions", self.api)
     }
+
+    // Fresh connection per request: llama.cpp closes idle keep-alive sockets,
+    // and reusing a dead one throws "error sending request for url".
+    pub fn client() -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .pool_max_idle_per_host(0)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    }
 }

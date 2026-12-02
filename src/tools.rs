@@ -74,13 +74,47 @@ fn tool_read(path: &str) -> String {
     }
 }
 
+// Syntax-check a freshly written file so errors come straight back to the model.
+// Only languages whose single-file check can't throw false errors from missing
+// deps/headers — python, shell, js, json. Compiled langs are left to `bash` builds.
+fn verify_file(path: &str) -> Option<String> {
+    let p = expanduser(path);
+    let ps = p.to_string_lossy().to_string();
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let (prog, args): (&str, Vec<String>) = match ext.as_str() {
+        "py" => ("python3", vec!["-c".into(), "import ast,sys; ast.parse(open(sys.argv[1]).read())".into(), ps]),
+        "sh" | "bash" => ("bash", vec!["-n".into(), ps]),
+        "js" | "mjs" | "cjs" => ("node", vec!["--check".into(), ps]),
+        "json" => ("python3", vec!["-c".into(), "import json,sys; json.load(open(sys.argv[1]))".into(), ps]),
+        _ => return None,
+    };
+    let out = Command::new(prog).args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).output().ok()?;
+    if out.status.success() {
+        Some("✓ syntax check passed".to_string())
+    } else {
+        let mut err = String::from_utf8_lossy(&out.stderr).to_string();
+        if err.trim().is_empty() {
+            err = String::from_utf8_lossy(&out.stdout).to_string();
+        }
+        let err: String = err.trim().chars().take(1500).collect();
+        Some(format!("✗ SYNTAX ERROR — you must fix this before finishing:\n{err}"))
+    }
+}
+
+fn with_check(msg: String, path: &str) -> String {
+    match verify_file(path) {
+        Some(v) => format!("{msg}\n{v}"),
+        None => msg,
+    }
+}
+
 fn tool_write(path: &str, content: &str) -> String {
     let p = expanduser(path);
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
     match fs::write(&p, content) {
-        Ok(_) => format!("wrote {} ({} bytes)", p.display(), content.len()),
+        Ok(_) => with_check(format!("wrote {} ({} bytes)", p.display(), content.len()), path),
         Err(e) => format!("[error: {e}]"),
     }
 }
@@ -100,7 +134,7 @@ fn tool_edit(path: &str, old: &str, new: &str, all: bool) -> String {
     }
     let replaced = txt.replace(old, new);
     match fs::write(&p, replaced) {
-        Ok(_) => format!("edited {}", p.display()),
+        Ok(_) => with_check(format!("edited {}", p.display()), path),
         Err(e) => format!("[error: {e}]"),
     }
 }
@@ -203,7 +237,14 @@ pub fn system_prompt(cfg: &Config) -> String {
     parts.push(
         "You are orplecode, a terminal coding agent on the user's machine. Use the tools to \
          actually run commands and read/write/edit files — don't just describe. Work in the \
-         current directory. Be terse."
+         current directory. Be terse.\n\n\
+         VERIFY YOUR WORK. After write_file/edit_file, the tool reports a syntax check: '✓ \
+         syntax check passed' or '✗ SYNTAX ERROR …'. If you see ✗, fix that file immediately \
+         before doing anything else. For languages with no auto-check (Rust, C/C++, Go, etc.), \
+         build or run the program yourself with bash (e.g. `cargo build`, `gcc … && ./a.out`, \
+         `python3 file.py`) and fix every error it reports. Do NOT end your turn until the \
+         program you were asked to write actually runs with no errors — a half-written or \
+         erroring program is a failed task."
             .to_string(),
     );
     parts.join("\n\n---\n\n")
