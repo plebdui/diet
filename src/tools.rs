@@ -26,29 +26,25 @@ pub fn expanduser(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
-fn tool_bash(cmd: &str) -> String {
-    let mut child = match Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+// Runs `cmd` to completion (or kills it after `timeout`), returning
+// (success, combined stdout+stderr). Shared by the bash tool and self_build.
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> (bool, String) {
+    let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
-        Err(e) => return format!("[error spawning: {e}]"),
+        Err(e) => return (false, format!("[error spawning: {e}]")),
     };
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
-                if start.elapsed() > Duration::from_secs(180) {
+                if start.elapsed() > timeout {
                     let _ = child.kill();
-                    return "[timed out after 180s]".into();
+                    return (false, format!("[timed out after {}s]", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return format!("[error: {e}]"),
+            Err(e) => return (false, format!("[error: {e}]")),
         }
     }
     let out = child.wait_with_output().unwrap();
@@ -57,13 +53,100 @@ fn tool_bash(cmd: &str) -> String {
         s.push_str("\n[stderr]\n");
         s.push_str(&String::from_utf8_lossy(&out.stderr));
     }
-    if !out.status.success() {
+    let ok = out.status.success();
+    if !ok {
         s = format!("[exit {}]\n{s}", out.status.code().unwrap_or(-1));
     }
-    if s.trim().is_empty() {
-        "[no output]".into()
-    } else {
-        trunc(s)
+    (ok, if s.trim().is_empty() { "[no output]".into() } else { s })
+}
+
+fn tool_bash(cmd: &str) -> String {
+    let mut c = Command::new("sh");
+    c.arg("-c").arg(cmd);
+    let (_, out) = run_with_timeout(c, Duration::from_secs(180));
+    trunc(out)
+}
+
+// ---------- self-modification (guarded) ----------
+// orplecode may edit its own source with the normal file tools, but the only
+// way a change actually reaches the running program is through self_build:
+// it compiles first and refuses to touch the installed binary on failure, so
+// a bad edit can't brick the agent. self_rollback restores the last good
+// binary if a build that did install turns out to misbehave.
+fn self_src_dir() -> PathBuf {
+    expanduser("~/orplecode")
+}
+fn self_bin_path() -> PathBuf {
+    expanduser("~/.local/bin/orple")
+}
+fn self_bak_path() -> PathBuf {
+    expanduser("~/.local/bin/orple.bak")
+}
+
+fn tool_self_build() -> String {
+    let src = self_src_dir();
+    if !src.join("Cargo.toml").exists() {
+        return format!("[error: no Cargo.toml at {} — can't self-build]", src.display());
+    }
+    let mut c = Command::new("cargo");
+    c.args(["build", "--release"]).current_dir(&src);
+    let (ok, out) = run_with_timeout(c, Duration::from_secs(300));
+    if !ok {
+        return format!(
+            "✗ BUILD FAILED — installed binary untouched, still running the old version.\n{}",
+            trunc(out)
+        );
+    }
+    let built = src.join("target/release/orple");
+    let bin = self_bin_path();
+    let bak = self_bak_path();
+    if bin.exists() {
+        if let Err(e) = fs::copy(&bin, &bak) {
+            return format!("[build ok, but failed to back up current binary: {e} — aborted install]");
+        }
+    }
+    // --remove-destination: unlink first so this works even while the old
+    // binary is still running (open fds keep working on the deleted inode).
+    match fs::remove_file(&bin).or(Ok(())).and_then(|_| fs::copy(&built, &bin).map(|_| ())) {
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&bin) {
+                    let mut perm = meta.permissions();
+                    perm.set_mode(0o755);
+                    let _ = fs::set_permissions(&bin, perm);
+                }
+            }
+            "✓ build passed, installed to ~/.local/bin/orple. Any already-running orple session \
+             keeps using the old code until it's restarted. If the new version misbehaves, call \
+             self_rollback."
+                .to_string()
+        }
+        Err(e) => format!("[build ok, but install failed: {e}]"),
+    }
+}
+
+fn tool_self_rollback() -> String {
+    let bak = self_bak_path();
+    if !bak.exists() {
+        return "[error: no backup at ~/.local/bin/orple.bak — nothing to roll back to]".into();
+    }
+    let bin = self_bin_path();
+    match fs::remove_file(&bin).or(Ok(())).and_then(|_| fs::copy(&bak, &bin).map(|_| ())) {
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&bin) {
+                    let mut perm = meta.permissions();
+                    perm.set_mode(0o755);
+                    let _ = fs::set_permissions(&bin, perm);
+                }
+            }
+            "✓ restored the previous binary. Restart orple to use it.".to_string()
+        }
+        Err(e) => format!("[error restoring backup: {e}]"),
     }
 }
 
@@ -181,7 +264,11 @@ pub fn build_tools() -> Value {
         {"type":"function","function":{"name":"memory_append","description":"Append a dated note to an existing memory (creates it if missing).",
           "parameters":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"}},"required":["title","content"]}}},
         {"type":"function","function":{"name":"memory_delete","description":"Delete a memory note that is wrong or stale.",
-          "parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}}
+          "parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}},
+        {"type":"function","function":{"name":"self_build","description":"Compile your own source (~/orplecode) and, only if the build succeeds, install it to ~/.local/bin/orple, backing up the previous binary first. If the build fails, the installed binary is left untouched and the compiler error is returned. This is the ONLY way to deploy a change you made to your own source — never install a self-built binary by hand with bash.",
+          "parameters":{"type":"object","properties":{},"required":[]}}},
+        {"type":"function","function":{"name":"self_rollback","description":"Restore the previous orple binary from backup, undoing the last self_build install. Use this if a self-modification you just shipped turns out to be broken or behaves worse.",
+          "parameters":{"type":"object","properties":{},"required":[]}}}
     ])
 }
 
@@ -207,6 +294,8 @@ pub fn dispatch(cfg: &Config, name: &str, args: &Value) -> String {
         "memory_save" => memory::t_save(cfg, s(args, "title"), s(args, "content"), s(args, "category"), s(args, "related"), s(args, "tags")),
         "memory_append" => memory::t_append(cfg, s(args, "title"), s(args, "content")),
         "memory_delete" => memory::t_delete(cfg, s(args, "title")),
+        "self_build" => tool_self_build(),
+        "self_rollback" => tool_self_rollback(),
         other => format!("[unknown tool {other}]"),
     }
 }
@@ -244,7 +333,14 @@ pub fn system_prompt(cfg: &Config) -> String {
          build or run the program yourself with bash (e.g. `cargo build`, `gcc … && ./a.out`, \
          `python3 file.py`) and fix every error it reports. Do NOT end your turn until the \
          program you were asked to write actually runs with no errors — a half-written or \
-         erroring program is a failed task."
+         erroring program is a failed task.\n\n\
+         SELF-MODIFICATION. Your own source is at ~/orplecode (Rust; binary `orple`, installed \
+         at ~/.local/bin/orple). You may read and edit it like any other code. But you must \
+         deploy a change only through the self_build tool — it compiles first and refuses to \
+         install if the build fails, so a bad edit can't brick you. Never `cp`/install a \
+         self-built binary over ~/.local/bin/orple yourself with bash; that skips the build \
+         gate. If a change you shipped this way turns out broken, call self_rollback. A running \
+         session keeps the old code until it's restarted, so say so after a self_build."
             .to_string(),
     );
     parts.join("\n\n---\n\n")
