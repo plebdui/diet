@@ -150,7 +150,7 @@ fn stream_turn(
     Ok((content, out))
 }
 
-fn summarize(cfg: &Config, client: &reqwest::blocking::Client, old: &[Value]) -> Result<String, String> {
+fn format_transcript(old: &[Value]) -> String {
     let mut transcript = String::new();
     for m in old {
         let role = m["role"].as_str().unwrap_or("?");
@@ -165,6 +165,11 @@ fn summarize(cfg: &Config, client: &reqwest::blocking::Client, old: &[Value]) ->
         };
         transcript.push_str(&format!("{role}: {c}\n"));
     }
+    transcript
+}
+
+fn summarize(cfg: &Config, client: &reqwest::blocking::Client, transcript: &str) -> Result<String, String> {
+    let mut transcript = transcript.to_string();
     if transcript.len() > 12000 {
         transcript.truncate(12000);
     }
@@ -202,7 +207,12 @@ fn maybe_compact(cfg: &Config, client: &reqwest::blocking::Client, msgs: &Shared
         (est_tokens(&g), cut, g[1..cut].to_vec())
     };
     let _ = tx.send(Ev::Compacting);
-    let summ = match summarize(cfg, client, &middle) {
+    let transcript = format_transcript(&middle);
+    // Save the full pre-summary transcript to short-term memory before it's
+    // discarded, so compacting loses nothing permanently — memory_read it
+    // back if the inline summary turns out not to be enough.
+    let title = memory::offload_working(cfg, &transcript);
+    let summ = match summarize(cfg, client, &transcript) {
         Ok(s) if !s.is_empty() => s,
         _ => return,
     };
@@ -211,7 +221,9 @@ fn maybe_compact(cfg: &Config, client: &reqwest::blocking::Client, msgs: &Shared
         return;
     }
     let mut rebuilt = vec![g[0].clone()];
-    rebuilt.push(json!({"role":"system","content": format!("⟪working memory⟫ conversation so far:\n{summ}")}));
+    rebuilt.push(json!({"role":"system","content": format!(
+        "⟪working memory⟫ conversation so far (full transcript saved to memory \"{title}\" if you need more detail):\n{summ}"
+    )}));
     rebuilt.extend_from_slice(&g[cut..]);
     let after = est_tokens(&rebuilt);
     *g = rebuilt;
