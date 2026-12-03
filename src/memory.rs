@@ -265,7 +265,12 @@ pub fn search_notes(cfg: &Config, query: &str, limit: usize) -> Vec<Note> {
         let tagcat = format!("{} {}", n.tags, n.category).to_lowercase();
         let body = n.body.to_lowercase();
         let mut score = 0i64;
-        let mut matched = 0i64; // distinct query terms this note hit
+        // Weighted, not counted: short words (3-5 chars, e.g. "home", "back",
+        // "file") are common across unrelated prose and worth half a point;
+        // only longer, more specific words count as full evidence of a real
+        // topic match. Prevents a prose-heavy note from matching any prompt
+        // that happens to share two throwaway words with its body.
+        let mut matched_weight = 0.0f64;
         for t in &terms {
             let mut hit = false;
             if title.contains(t) {
@@ -282,16 +287,18 @@ pub fn search_notes(cfg: &Config, query: &str, limit: usize) -> Vec<Note> {
                 hit = true;
             }
             if hit {
-                matched += 1;
+                matched_weight += if t.len() >= 6 { 1.0 } else { 0.5 };
             }
         }
         if title.contains(&raw) {
             score += 3;
         }
-        // Relevance floor: a title/tag hit, or at least two distinct content
-        // words matched. A single incidental body word is not enough to inject.
-        let strong = term_in(&terms, &title) || term_in(&terms, &tagcat);
-        if (strong && score > 0) || matched >= 2 {
+        // Relevance floor: a title hit, or enough weighted content-word
+        // overlap. A tag/category hit alone is too generic (e.g. a category
+        // word like "repo" would then match almost any coding prompt) so it
+        // only counts via the matched_weight path below.
+        let strong = term_in(&terms, &title);
+        if (strong && score > 0) || matched_weight >= 2.0 {
             scored.push((score, n.updated.clone(), n));
         }
     }
