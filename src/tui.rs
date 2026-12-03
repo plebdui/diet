@@ -286,8 +286,8 @@ impl State {
         queue!(out, BeginSynchronizedUpdate, cursor::Hide, Clear(ClearType::All))?;
 
         // title bar
-        put(out, 0, 0, " orplecode ", VIOLET, true)?;
-        put(out, 12, 0, &format!("· {}", self.cfg.model), DIM, false)?;
+        put(out, 0, 0, " orple ", VIOLET, true)?;
+        put(out, 7, 0, &format!("· {}", self.cfg.model), DIM, false)?;
         let mut stats = vec![format!("❖ {}", self.mem_count)];
         if self.tps > 0.0 {
             stats.push(format!("{:.0} tok/s", self.tps));
@@ -465,7 +465,7 @@ pub fn run(cfg: Config) -> io::Result<()> {
         .map(|r| r.status().is_success())
         .unwrap_or(false);
     if !ok {
-        eprintln!("orplecode: server not reachable at {} — start it with `orple serve`", cfg.api);
+        eprintln!("orple: server not reachable at {} — start it with `orple serve`", cfg.api);
         return Ok(());
     }
     memory::write_index(&cfg);

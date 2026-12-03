@@ -110,7 +110,7 @@ fn maybe_open_window() -> bool {
         Err(_) => return false,
     };
     let spawned = Command::new("setsid")
-        .args(["-f", "kitty", "--title", "orplecode",
+        .args(["-f", "kitty", "--title", "orple",
                "-o", &format!("background_image={}", bg.display()),
                "-o", "background_image_layout=scaled",
                "-e", "env", "ORPLECODE_INWIN=1"])
@@ -169,7 +169,7 @@ fn main() {
             }
             memory::write_index(&cfg);
             if let Err(e) = tui::run(cfg) {
-                eprintln!("orplecode error: {e}");
+                eprintln!("orple error: {e}");
             }
         }
     }

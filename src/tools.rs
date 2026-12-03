@@ -324,7 +324,7 @@ pub fn system_prompt(cfg: &Config) -> String {
         }
     }
     parts.push(
-        "You are orplecode, a terminal coding agent on the user's machine. Use the tools to \
+        "You are orple, a terminal coding agent on the user's machine. Use the tools to \
          actually run commands and read/write/edit files — don't just describe. Work in the \
          current directory. Be terse.\n\n\
          VERIFY YOUR WORK. After write_file/edit_file, the tool reports a syntax check: '✓ \
