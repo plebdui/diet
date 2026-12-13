@@ -1,54 +1,96 @@
-# Diet
+# diet
 
-Diet is a Rust terminal coding agent. It sends chat-completion requests to an OpenAI-compatible server, streams replies, and lets the model use shell, file, and Obsidian memory tools. The default setup runs a local llama.cpp server.
+A terminal coding agent for a local llama.cpp server. It runs on an 8 GB GPU with a 27,648-token context window, and it keeps long sessions usable through structured compaction, tool-output eviction, and a pinned set of your own requests.
 
-## Project map
+## Requirements
 
-The source is intentionally kept as a standard Cargo project: `Cargo.toml`, `Cargo.lock`, and focused modules in `src/`. The linked Obsidian notes provide the visual project map: open **Diet Project** in `~/Documents/Obsidian Vault/diet-memory/` and follow its links to the agent, model setup, tools, memory, and TUI notes.
+- Rust (stable) to build
+- A llama.cpp build with `llama-server` at `~/llama.cpp/build/bin/llama-server`
+- A GGUF model. The default is Qwen3.5-9B Q4_K_M, set in `~/.config/diet/config`
 
-## Build
+## Build and install
 
-```sh
+```
 cargo build --release
+install -m 755 target/release/diet ~/.local/bin/diet
 ```
 
-## Run
+## Usage
 
-```sh
-diet                 # open the TUI; starts the built-in local server if needed
-diet model           # interactively change the API URL, model ID, or local model
-diet serve            # start the built-in llama.cpp server only
-diet run "prompt"    # send one prompt without opening the TUI
-diet status
-diet stop
-diet logs
+```
+diet              # full-screen chat
+diet run "task"   # one turn, prints the reply (for scripts and tests)
+diet status       # is the model server up, and which model is loaded
+diet serve        # start the server
+diet stop         # stop the server
+diet logs         # follow the server log
+diet model        # choose the endpoint or model
 ```
 
-The default model is [Qwen3-30B-A3B-abliterated](https://huggingface.co/huihui-ai/Qwen3-30B-A3B-abliterated), loaded as a Q4_K_M GGUF from [this compatible repository](https://huggingface.co/Sowkwndms/Qwen3-30B-A3B-abliterated-Q4_K_M-GGUF). Diet keeps the requested model ID while llama.cpp loads the quantized weights. It downloads them on first launch. The local server must be available at `~/llama.cpp/build/bin/llama-server`.
+## How context is kept small
 
-`diet model` presents four choices: the recommended model, another Hugging Face GGUF repo, a downloaded GGUF file, or an already-running API server. It saves settings in `~/.config/diet/config`. External endpoints must be started separately. The current wizard does not configure API-key authentication, and tool calling depends on the selected server and model.
+- **Budget:** compaction starts at 70% of the window (`DIET_CTX`, default 27648). Requests reserve room for the reply.
+- **Eviction first:** superseded tool results are dropped, then old directory listings, then long outputs are cut to their head and tail, then the oldest are stubbed. The last two user turns are never touched (`DIET_EVICTION=0` turns this off).
+- **Card:** when eviction isn't enough, the middle of the conversation becomes a code-built state card. It holds the file table, the goal, the coded ops with status, and any constraints. No model call is involved. The card is checked against the workspace and the real tool history, and repaired where it can be.
+- **Pinned requests:** your own messages are kept verbatim. Rules and constraints are kept ahead of other requests.
+- **Stable prefix:** the system prompt, pinned requests, and card are kept byte-identical between turns, so llama.cpp reuses its cache. Recalled notes are moved out of the prefix.
 
-## Settings
+## Speed
 
-Environment variables override saved settings.
+- Prefix cache reuse (`cache_prompt`): prefill fell 83% on the benchmark, and total time per call fell 70%.
+- Keep-alive connections by default (`DIET_KEEPALIVE=0` turns it off).
+- Read-only tool calls in one round run in parallel (up to four at a time).
+- Only the tool schemas likely to be needed are sent each round. Set `DIET_SCHEMA_DIET=0` to send them all.
+- Per-turn response budgets: 300 tokens after a successful tool result, 500 after an error, 1000 for a first reply, 600 otherwise.
 
-| Variable | Default |
-| --- | --- |
-| `DIET_API` | `http://127.0.0.1:8080/v1` |
-| `DIET_MODEL` | `huihui-ai/Qwen3-30B-A3B-abliterated` |
-| `DIET_MODEL_FILE` | `hf:Sowkwndms/Qwen3-30B-A3B-abliterated-Q4_K_M-GGUF:Q4_K_M` |
-| `DIET_VAULT` | `~/Documents/Obsidian Vault` |
-| `DIET_HOST` / `DIET_PORT` | `127.0.0.1` / `8080` |
-| `DIET_CPU_MOE` / `DIET_CTX` / `DIET_THREADS` | `40` / `24576` / `8` |
+## Memory
 
-## Obsidian files
+Notes are plain text, not Obsidian:
 
-- `diet-memory/` stores durable notes, `System.md`, `Rules.md`, the `Memory Map`, and generated category pages for graph navigation.
-- `diet-short-term/` stores context saved during conversation compaction. These notes are retrieved on demand, not automatically injected.
-- `~/.local/share/diet/catalog.md` is a compact list of memory titles loaded into the model context.
+- `~/.local/share/diet/notes/memory/`: long-term notes. `System.txt` is the system prompt, `Rules.txt` the rules.
+- `~/.local/share/diet/notes/short-term/`: working log, rotated at 200 KB.
 
-Durable notes link to the Memory Map and to their category page. The Obsidian graph can show how project subsystems and remembered facts connect.
+The model can search, read, save, append to, and delete notes with the `memory_*` tools. Automatic per-message recall is off; set `DIET_RECALL=1` to turn it on.
 
-## License
+## Environment variables
 
-MIT
+| Variable | Default | Effect |
+|---|---|---|
+| `DIET_CTX` | 27648 | Context window in tokens |
+| `DIET_DEBUG` | off | Writes per-call timings and compaction events to `~/.local/share/diet/debug.log` |
+| `DIET_EVICTION` | on | `0` disables tool-output eviction |
+| `DIET_RECALL` | off | `1` enables automatic note recall |
+| `DIET_KEEPALIVE` | on | `0` opens a new connection per request |
+| `DIET_THINK` | off | `1` turns on the model's thinking mode |
+| `DIET_SCHEMA_DIET` | on | `0` sends every tool schema every round |
+| `DIET_TOOLGRAMMAR` | off | `1` writes tool calls as `<<CALL name {json}>>`, constrained by `grammars/toolcall.gbnf` |
+
+## Tests
+
+```
+cargo test --release
+```
+
+## Measured (live, 30-turn sessions unless noted)
+
+- Prefix cache: prefill 3,683 ms to 619 ms per call; re-processed tokens down 87%.
+- Compaction: eviction freed 450 to 3,000 tokens per event. The card path freed about 11,500 tokens in one forced run.
+- Stable prefix: 1,547 tokens, unchanged across a 30-turn run.
+- Recall of a turn-1 rule at turn 30: correct, after the pinned-request fix.
+- Latency: generation is about two-thirds of call time. Connection overhead is 18 ms median with keep-alive.
+- Thinking off: no runs ended without an answer (0 of 10), down from 7 of 20.
+
+Not yet measured: tool-call failure rate on real work, the tool-call grammar mode, and the parallel executor on slow tools.
+
+## Layout
+
+- `src/agent.rs`: the turn loop, compaction, batching
+- `src/card.rs`, `src/verify.rs`: the card format, parser, and checks
+- `src/eviction.rs`, `src/history.rs`: tool-output eviction and supersession
+- `src/constraints.rs`: extraction of user constraints
+- `src/tools.rs`: tool schemas and dispatch
+- `src/memory.rs`: notes
+- `src/tui.rs`: the terminal interface
+- `docs/card-spec.md`: the card format
+- `grammars/`: GBNF grammars for the card and for tool calls
+- `bench/`: the benchmark harness and results
