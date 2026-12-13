@@ -93,33 +93,65 @@ pub fn expanduser(p: &str) -> PathBuf {
 // Runs `cmd` to completion (or kills it after `timeout`), returning
 // (success, combined stdout+stderr). Shared by the bash tool and self_build.
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> (bool, String) {
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
     let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => return (false, format!("[error spawning: {e}]")),
     };
+    // Drain both pipes on their own threads, so a background child holding them open can't block us.
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let mut readers = Vec::new();
+    for (pipe, buf) in [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .zip([out_buf.clone(), err_buf.clone()])
+    {
+        if let Some(mut pipe) = pipe {
+            readers.push(std::thread::spawn(move || {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match pipe.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.lock().unwrap().extend_from_slice(&tmp[..n]),
+                    }
+                }
+            }));
+        }
+    }
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return (false, format!("[timed out after {}s]", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return (false, format!("[error: {e}]")),
         }
+    };
+    // The shell has exited. Give the pipes two seconds to close; a background process
+    // (e.g. `server &`) may keep them open, and we return what we have rather than wait.
+    let drain = Instant::now();
+    while readers.iter().any(|r| !r.is_finished()) && drain.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let out = child.wait_with_output().unwrap();
-    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
-    if !out.stderr.is_empty() {
+    let mut s = String::from_utf8_lossy(&out_buf.lock().unwrap()).to_string();
+    let err = err_buf.lock().unwrap().clone();
+    if !err.is_empty() {
         s.push_str("\n[stderr]\n");
-        s.push_str(&String::from_utf8_lossy(&out.stderr));
+        s.push_str(&String::from_utf8_lossy(&err));
     }
-    let ok = out.status.success();
+    let ok = status.success();
     if !ok {
-        s = format!("[exit {}]\n{s}", out.status.code().unwrap_or(-1));
+        s = format!("[exit {}]\n{s}", status.code().unwrap_or(-1));
     }
     (ok, if s.trim().is_empty() { "[no output]".into() } else { s })
 }
@@ -441,7 +473,13 @@ pub fn select_tools(all: &Value, messages: &[Value], escalated: bool) -> Value {
         .and_then(|m| m["content"].as_str())
         .unwrap_or("")
         .to_lowercase();
-    if ["memory", "note", "remember", "recall", "save"].iter().any(|k| last_user.contains(k)) {
+    // Ignore path-like words, so "memory.rs" or "src/tools" don't count as asking about memory.
+    let prose: String = last_user
+        .split_whitespace()
+        .filter(|w| !w.contains('/') && !w.contains('.'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if ["memory", "note", "remember", "recall", "save"].iter().any(|k| prose.contains(k)) {
         for n in ["memory_search", "memory_read", "memory_list", "memory_save", "memory_append", "memory_delete"] {
             want.insert(n.to_string());
         }
@@ -488,5 +526,21 @@ mod schema_diet_tests {
     fn escalation_offers_everything() {
         let all = build_tools();
         assert_eq!(offered_names(&select_tools(&all, &[], true)).len(), offered_names(&all).len());
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    #[test]
+    fn background_child_does_not_hang_the_tool() {
+        let t0 = Instant::now();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "sleep 60 & echo started"]);
+        let (ok, out) = run_with_timeout(cmd, Duration::from_secs(30));
+        assert!(ok, "{out}");
+        assert!(out.contains("started"));
+        assert!(t0.elapsed() < Duration::from_secs(10), "took {:?}", t0.elapsed());
     }
 }

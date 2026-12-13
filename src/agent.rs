@@ -707,7 +707,7 @@ pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
         let snapshot = msgs.lock().unwrap().clone();
         let round_tools = tools::select_tools(&tools, &snapshot, escalated);
         let offered = tools::offered_names(&round_tools);
-        debug_line(&format!("schemas offered={} of {}", offered.len(), tools::offered_names(&tools).len()));
+        debug_line(&format!("schemas offered={} of {} tokens={} of {}", offered.len(), tools::offered_names(&tools).len(), est_value(&round_tools), est_value(&tools)));
         let turn = if std::env::var("DIET_TOOLGRAMMAR").map(|v| v == "1").unwrap_or(false) {
             grammar_turn(&cfg, &client, &snapshot).map(|(c, calls)| {
                 if !c.is_empty() {
