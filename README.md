@@ -45,7 +45,7 @@ diet model        # choose the endpoint or model
 
 ## Memory
 
-Notes are plain text, not Obsidian:
+Notes are plain text:
 
 - `~/.local/share/diet/notes/memory/`: long-term notes. `System.txt` is the system prompt, `Rules.txt` the rules.
 - `~/.local/share/diet/notes/short-term/`: working log, rotated at 200 KB.
