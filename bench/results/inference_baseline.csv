@@ -1,0 +1,9 @@
+context_depth,test,tokens_per_s,setting
+0,pp512,1140.8,ub512 q8_0/q8_0 -t 8 -fa 1 -ngl 99
+0,tg32,47.2,ub512 q8_0/q8_0 -t 8 -fa 1 -ngl 99
+4096,pp512,1080.6,ub512 q8_0/q8_0 -t 8 -fa 1 -ngl 99
+4096,tg32,46.1,ub512 q8_0/q8_0 -t 8 -fa 1 -ngl 99
+16384,pp512,933.1,ub512 q8_0/q8_0 -t 8 -fa 1 -ngl 99
+16384,tg32,41.5,ub512 q8_0/q8_0 -t 8 -fa 1 -ngl 99
+27000,pp512,837.5,ub512 q8_0/q8_0 -t 8 -fa 1 -ngl 99
+27000,tg32,38.5,ub512 q8_0/q8_0 -t 8 -fa 1 -ngl 99
