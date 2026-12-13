@@ -147,7 +147,7 @@ static TRUNC_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static BUDGET_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn response_budget(messages: &[Value]) -> u32 {
-    if BUDGET_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+    if BUDGET_OFF.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("DIET_BUDGET").map(|v| v == "0").unwrap_or(false) {
         return 4096;
     }
     let last = messages.last();
