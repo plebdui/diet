@@ -1,0 +1,10 @@
+measure,without_schema_diet,with_schema_diet,note
+schema tokens per round (short tasks),1145,353,20 rounds per mode
+tools offered per round (short tasks),13,5,core set plus recent/keyword tools
+schema tokens per round (50-turn live),,353,202 rounds
+completion (short tasks),10/10,10/10,final answer present
+compactions (30-turn live),13 (earlier run),9,different driver runs; compare with care
+compactions (50-turn live),,17,13 eviction + 4 card
+turns processed (50-turn live),,50/50,0 dropped
+card errors (50-turn live),,0,
+turn-1 rule recalled at turn 50,,correct,
