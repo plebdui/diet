@@ -98,6 +98,7 @@ struct State {
     action: String,
     last_mem: String,
     ctx_tokens: i64,
+    override_repeat: bool,
     mem_count: usize,
     tools: Value,
     tx: Sender<Ev>,
@@ -124,6 +125,7 @@ impl State {
             action: "ready".into(),
             last_mem: String::new(),
             ctx_tokens: 0,
+            override_repeat: false,
             mem_count,
             tools: tools::build_tools(),
             tx,
@@ -142,6 +144,13 @@ impl State {
 
     fn submit(&mut self) {
         let text = self.input.trim().to_string();
+        // /overriderepeat: the next message tells the model that repeated tool calls are intended.
+        if text == "/overriderepeat" || text == "/orr" {
+            self.input.clear();
+            self.override_repeat = true;
+            self.add(Role::Mem, "❖ next message: repeated tool calls are intended, not a loop");
+            return;
+        }
         self.input.clear();
         if text.is_empty() {
             return;
@@ -162,9 +171,15 @@ impl State {
                 }
                 g.push(json!({"role":"system","content":block}));
             }
-            g.push(json!({"role":"user","content":text}));
+            let sent = if self.override_repeat {
+                format!("{text}\n\n[user note: repeated tool calls are intended for this request. Do not decline them as a loop; make each call.]")
+            } else {
+                text.clone()
+            };
+            g.push(json!({"role":"user","content": sent}));
         }
         self.add(Role::User, &text);
+        self.override_repeat = false;
         if !hits.is_empty() {
             let titles: Vec<String> = hits.iter().map(|n| n.title.clone()).collect();
             self.add(Role::Mem, &format!("❖ recalled: {}", titles.join(", ")));

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 pub type Shared = Arc<Mutex<Vec<Value>>>;
 
-const MAX_TOOL_ROUNDS: usize = 40;
+const MAX_TOOL_ROUNDS: usize = 12;
 const TRIGGER_PCT: i64 = 70;
 const KEEP_RECENT_TOOLS: usize = 4;
 const PIN_PREFIX: &str = "⟪pinned requests⟫";
@@ -657,11 +657,21 @@ pub(crate) fn checked_card(prior: &str, candidate: String) -> String {
     }
 }
 
+// Cooldown: after a compaction that frees little, compacting again on every round just churns
+// (the next tool result refills the space). Stay off until the context nears the hard limit.
+// Cleared at the start of each turn.
+static COMPACT_COOLDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MIN_USEFUL_FREE: i64 = 2000;
+
 fn maybe_compact(cfg: &Config, msgs: &Shared, tx: &Sender<Ev>, fixed: i64) {
     let (before, cut, middle) = {
         let mut g = msgs.lock().unwrap();
         let before = est_tokens(&g) + fixed;
         if before < trigger(cfg) {
+            return;
+        }
+        let hard = cfg.ctx_window() as i64 - 4096;
+        if COMPACT_COOLDOWN.load(std::sync::atomic::Ordering::Relaxed) && before < hard {
             return;
         }
         let user_idx: Vec<usize> = g
@@ -684,6 +694,8 @@ fn maybe_compact(cfg: &Config, msgs: &Shared, tx: &Sender<Ev>, fixed: i64) {
         if std::env::var("DIET_EVICTION").map(|v| v != "0").unwrap_or(true) {
             let report = crate::eviction::evict(&mut g[..], trigger(cfg) - fixed, cut);
             if report.after + fixed < trigger(cfg) {
+                let freed = (before - report.after - fixed).max(0);
+                COMPACT_COOLDOWN.store(freed < MIN_USEFUL_FREE, std::sync::atomic::Ordering::Relaxed);
                 debug_line(&format!("compact path=eviction freed={}", (before - report.after - fixed).max(0)));
                 let _ = tx.send(Ev::Compacted((before - report.after - fixed).max(0)));
                 return;
@@ -755,6 +767,7 @@ fn maybe_compact(cfg: &Config, msgs: &Shared, tx: &Sender<Ev>, fixed: i64) {
     rebuilt.extend_from_slice(&g[cut..]);
     let after = est_tokens(&rebuilt) + fixed;
     *g = rebuilt;
+    COMPACT_COOLDOWN.store((before - after).max(0) < MIN_USEFUL_FREE, std::sync::atomic::Ordering::Relaxed);
     debug_line(&format!("compact path=card freed={}", (before - after).max(0)));
     debug_line(&format!("card dump:\n{state}\n--- end card"));
     let _ = tx.send(Ev::Compacted((before - after).max(0)));
@@ -764,6 +777,7 @@ pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
     let client = Config::client();
     let tools = if tools::merged_enabled() { tools::merged_tools() } else { tools };
     let fixed = est_value(&tools);
+    COMPACT_COOLDOWN.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut escalated = false;
     for _ in 0..MAX_TOOL_ROUNDS {
         maybe_compact(&cfg, &msgs, &tx, fixed);
