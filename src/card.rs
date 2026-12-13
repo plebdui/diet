@@ -42,6 +42,7 @@ pub struct Card {
     pub constraints: Vec<String>,
     pub ops: Vec<Op>,
     pub note: Option<String>,
+    pub next: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -150,6 +151,9 @@ pub fn render(card: &Card) -> String {
     if let Some(n) = &card.note {
         out.push_str(&format!("N {n}\n"));
     }
+    if let Some(x) = &card.next {
+        out.push_str(&format!("X {x}\n"));
+    }
     out
 }
 
@@ -208,11 +212,18 @@ pub fn parse(text: &str) -> Result<Card, ParseError> {
         note = Some(line.strip_prefix("N ").ok_or(ParseError::LineAfterNote { line: i + 1 })?.to_string());
         i += 1;
     }
+    let mut next = None;
+    if let Some(line) = lines.get(i) {
+        if let Some(x) = line.strip_prefix("X ") {
+            next = Some(x.to_string());
+            i += 1;
+        }
+    }
     if i < lines.len() {
         return Err(ParseError::LineAfterNote { line: i + 1 });
     }
 
-    Ok(Card { files, goal, constraints, ops, note })
+    Ok(Card { files, goal, constraints, ops, note, next })
 }
 
 #[cfg(test)]

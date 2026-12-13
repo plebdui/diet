@@ -472,6 +472,7 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
     let mut files: Vec<String> = Vec::new();
     let mut goal = String::new();
     let mut note = String::new();
+    let mut next = String::new();
     let mut ops: Vec<String> = Vec::new();
     let mut constraints: Vec<String> = Vec::new();
     for l in prior.lines() {
@@ -479,6 +480,8 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
             if let Some((_, p)) = r.split_once(' ') {
                 files.push(p.to_string());
             }
+        } else if let Some(x) = l.strip_prefix("X ") {
+            next = x.to_string();
         } else if let Some(c) = l.strip_prefix("C ") {
             constraints = c.split(" | ").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
         } else if let Some(g) = l.strip_prefix("G ") {
@@ -536,6 +539,9 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
                     }
                 } else if !content_of(m).is_empty() {
                     note = one_line(content_of(m), 120);
+                    if let Some(plan) = plan_sentence(content_of(m)) {
+                        next = plan;
+                    }
                 }
             }
             _ => {}
@@ -574,7 +580,24 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
     if !note.is_empty() {
         out.push_str(&format!("N {note}\n"));
     }
+    if !next.is_empty() {
+        out.push_str(&format!("X {next}\n"));
+    }
     out
+}
+
+// P9.1: the model's stated next step, taken from its last reply by pattern. A wrong NEXT is
+// better than none; an empty NEXT is better than a made-up one.
+pub(crate) fn plan_sentence(text: &str) -> Option<String> {
+    const LEADS: &[&str] = &["I'll ", "I will ", "Next, ", "Next I ", "Now I'll ", "Now I will ", "Let me "];
+    // Split at sentence ends (dot then space, or newline) so file names like main.rs stay whole.
+    for sentence in text.replace(". ", "\n").split('\n') {
+        let t = sentence.trim().trim_end_matches('.').trim();
+        if LEADS.iter().any(|l| t.starts_with(l)) {
+            return Some(t.chars().take(200).collect::<String>());
+        }
+    }
+    None
 }
 
 // Safety net: a card that doesn't parse is logged and the previous card is kept.
@@ -879,5 +902,25 @@ mod budget_tests {
         assert_eq!(response_budget(&[user.clone(), ok_tool]), 300);
         assert_eq!(response_budget(&[user, err_tool]), 500);
         assert_eq!(response_budget(&[json!({"role": "assistant", "content": "x"})]), 600);
+    }
+}
+
+#[cfg(test)]
+mod next_tests {
+    use super::*;
+
+    #[test]
+    fn plan_sentence_finds_stated_next_step() {
+        assert_eq!(plan_sentence("Done reading. I'll now edit main.rs to fix the import.").as_deref(), Some("I'll now edit main.rs to fix the import"));
+        assert_eq!(plan_sentence("Here is the answer."), None);
+    }
+
+    #[test]
+    fn next_is_carried_forward_and_round_trips() {
+        let first = build_card("", &[json!({"role": "user", "content": "fix it"}), json!({"role": "assistant", "content": "I'll edit main.rs next."})]);
+        assert!(first.contains("\nX I'll edit main.rs next"), "{first}");
+        let second = build_card(&first, &[json!({"role": "user", "content": "more"}), json!({"role": "assistant", "content": "thanks"})]);
+        assert!(second.contains("X I'll edit main.rs next"));
+        assert!(crate::card::parse(&second).unwrap().next.is_some());
     }
 }

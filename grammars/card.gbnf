@@ -1,5 +1,7 @@
 # Compaction card grammar. Spec: docs/card-spec.md. Parser: src/card.rs.
-root ::= legend "\n" files goal "\n" (constraintline "\n")? opsline "\n" (note "\n")?
+root ::= legend "\n" files goal "\n" (constraintline "\n")? opsline "\n" (note "\n")? (next "\n")?
+
+next ::= "X " [^\n]*
 
 constraintline ::= "C " [^\n]*
 
