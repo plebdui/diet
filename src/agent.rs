@@ -576,7 +576,18 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
     if !kept_c.is_empty() {
         out.push_str(&format!("C {}\n", kept_c.join(" | ")));
     }
-    out.push_str(&format!("ops {}\n", kept.join(" | ")));
+    // P9.3: runs of the same op are written as "N*op" (e.g. 3*R F1+). The parser expands them.
+    let mut packed: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < kept.len() {
+        let mut j = i;
+        while j < kept.len() && kept[j] == kept[i] {
+            j += 1;
+        }
+        packed.push(if j - i > 1 { format!("{}*{}", j - i, kept[i]) } else { kept[i].clone() });
+        i = j;
+    }
+    out.push_str(&format!("ops {}\n", packed.join(" | ")));
     if !note.is_empty() {
         out.push_str(&format!("N {note}\n"));
     }

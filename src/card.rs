@@ -197,13 +197,20 @@ pub fn parse(text: &str) -> Result<Card, ParseError> {
     let mut ops = Vec::new();
     if !ops_text.is_empty() {
         for (index, entry) in ops_text.split(" | ").enumerate() {
+            // P9.3: "N*op" stands for N identical ops.
+            let (repeat, entry) = match entry.split_once('*') {
+                Some((n, rest)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => (n.parse::<usize>().unwrap_or(1).max(1), rest),
+                _ => (1, entry),
+            };
             let op = parse_op(entry, index)?;
             if let Target::File(id) = op.target {
                 if id == 0 || id > files.len() {
                     return Err(ParseError::FileRefOutOfRange { index, id });
                 }
             }
-            ops.push(op);
+            for _ in 0..repeat {
+                ops.push(op.clone());
+            }
         }
     }
 
@@ -351,5 +358,30 @@ mod tests {
         assert!(matches!(parse(&format!("{legend}\nG x\nops R F3+")), Err(ParseError::FileRefOutOfRange { .. })));
         assert!(matches!(parse(&format!("{legend}\nF1 a\nG x\nops R F1+\nN a\nG again")), Err(ParseError::LineAfterNote { .. })));
         assert!(matches!(parse(&format!("{legend}\nG x\nops R F1")), Err(ParseError::BadOp { .. })));
+    }
+}
+
+#[cfg(test)]
+mod packing_tests {
+    use super::*;
+
+    #[test]
+    fn packed_run_expands_to_the_same_ops() {
+        let packed = format!("{}\nF1 a.rs\nG work\nops 3*R F1+ | E F1+\n", crate::agent::LEGEND);
+        let raw = format!("{}\nF1 a.rs\nG work\nops R F1+ | R F1+ | R F1+ | E F1+\n", crate::agent::LEGEND);
+        assert_eq!(parse(&packed).unwrap().ops, parse(&raw).unwrap().ops);
+    }
+
+    #[test]
+    fn builder_packs_repeats_and_round_trips() {
+        use serde_json::json;
+        let mut h = vec![json!({"role": "user", "content": "read it"})];
+        for i in 0..3 {
+            h.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a.rs\"}"}}]}));
+            h.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "fn x() {}"}));
+        }
+        let card = crate::agent::build_card("", &h);
+        assert!(card.contains("3*R F1+"), "{card}");
+        assert_eq!(parse(&card).unwrap().ops.len(), 3);
     }
 }
