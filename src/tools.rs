@@ -246,11 +246,45 @@ fn tool_self_rollback() -> String {
     }
 }
 
-fn tool_read(path: &str) -> String {
-    match fs::read_to_string(expanduser(path)) {
-        Ok(s) => trunc(s),
-        Err(e) => format!("[error: {e}]"),
+// P10.1: the last content read per path. A re-read of a changed file returns only the changed
+// block when that is clearly smaller than the file; otherwise the whole file as before.
+static READ_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn diff_block(old: &str, new: &str) -> Option<(usize, usize, Vec<String>)> {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    let max_suffix = a.len().min(b.len()) - prefix;
+    let suffix = (0..max_suffix).take_while(|&i| a[a.len() - 1 - i] == b[b.len() - 1 - i]).count();
+    if prefix + suffix == a.len() && prefix + suffix == b.len() {
+        return None; // identical
     }
+    let new_mid: Vec<String> = b[prefix..b.len() - suffix].iter().map(|l| l.to_string()).collect();
+    Some((prefix + 1, a.len() - suffix, new_mid))
+}
+
+fn tool_read(path: &str) -> String {
+    let full_path = expanduser(path);
+    let content = match fs::read_to_string(&full_path) {
+        Ok(s) => s,
+        Err(e) => return format!("[error: {e}]"),
+    };
+    let key = full_path.display().to_string();
+    let mut guard = READ_CACHE.lock().unwrap();
+    let cache = guard.get_or_insert_with(std::collections::HashMap::new);
+    let previous = cache.insert(key.clone(), content.clone());
+    if let Some(old) = previous {
+        if old != content {
+            if let Some((start, end, new_mid)) = diff_block(&old, &content) {
+                let block = format!("[changed since your last read of {path}: lines {start}-{end} now read]\n{}", new_mid.join("\n"));
+                // Use the diff only when it is well under the full file (below 60%).
+                if block.len() * 10 < content.len() * 6 {
+                    return block;
+                }
+            }
+        }
+    }
+    trunc(content)
 }
 
 // Syntax-check a freshly written file so errors come straight back to the model.
@@ -593,5 +627,40 @@ pub fn translate_merged(name: &str, args: &Value) -> (String, Value) {
             ("bash".into(), json!({"cmd": cmd}))
         }
         other => (other.to_string(), args.clone()),
+    }
+}
+
+#[cfg(test)]
+mod read_diff_tests {
+    use super::*;
+
+    #[test]
+    fn diff_block_finds_the_changed_lines() {
+        let old = "a\nb\nc\nd\n";
+        let new = "a\nB\nc\nd\n";
+        let (s, e, mid) = diff_block(old, new).unwrap();
+        assert_eq!((s, e), (2, 2));
+        assert_eq!(mid, vec!["B".to_string()]);
+    }
+
+    #[test]
+    fn identical_text_gives_no_block() {
+        assert!(diff_block("x\ny\n", "x\ny\n").is_none());
+    }
+
+    #[test]
+    fn reread_after_small_edit_returns_only_the_change() {
+        let dir = std::env::temp_dir().join("diet_readdiff");
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("big.txt");
+        let body: String = (0..200).map(|i| format!("line {i} some text here\n")).collect();
+        fs::write(&f, &body).unwrap();
+        let first = tool_read(f.to_str().unwrap());
+        assert!(first.contains("line 150"));
+        fs::write(&f, body.replace("line 150 some text here", "line 150 CHANGED")).unwrap();
+        let second = tool_read(f.to_str().unwrap());
+        assert!(second.starts_with("[changed since"), "{second}");
+        assert!(second.contains("CHANGED"));
+        assert!(second.len() < first.len() / 5);
     }
 }
