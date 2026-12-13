@@ -473,6 +473,8 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
     let mut goal = String::new();
     let mut note = String::new();
     let mut next = String::new();
+    let mut prior_hashes = String::new();
+    let mut touched: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut ops: Vec<String> = Vec::new();
     let mut constraints: Vec<String> = Vec::new();
     for l in prior.lines() {
@@ -480,6 +482,8 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
             if let Some((_, p)) = r.split_once(' ') {
                 files.push(p.to_string());
             }
+        } else if let Some(h) = l.strip_prefix("H ") {
+            prior_hashes = h.to_string();
         } else if let Some(x) = l.strip_prefix("X ") {
             next = x.to_string();
         } else if let Some(c) = l.strip_prefix("C ") {
@@ -525,6 +529,7 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
                                     files.len() - 1
                                 }
                             };
+                            touched.insert(idx + 1);
                             format!(" F{}", idx + 1)
                         } else if let Some(c) = args["cmd"].as_str() {
                             format!(" `{}`", op_text(c, 40))
@@ -558,6 +563,26 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
         kept.push(o.clone());
     }
     kept.reverse();
+    // P10.3 snapshot delta: drop ops on files that are unchanged since the last snapshot and
+    // were not touched in the new range. The file table still lists them.
+    let now: Vec<String> = files.iter().map(|f| file_hash(f)).collect();
+    let before: std::collections::HashMap<usize, String> = prior_hashes
+        .split(' ')
+        .filter_map(|t| {
+            let (id, h) = t.split_once('=')?;
+            Some((id.trim_start_matches('F').parse::<usize>().ok()?, h.to_string()))
+        })
+        .collect();
+    let unchanged: Vec<usize> = (1..=files.len())
+        .filter(|id| before.get(id).map(|h| h == &now[id - 1]).unwrap_or(false) && !touched.contains(id))
+        .collect();
+    kept.retain(|op| {
+        !unchanged.iter().any(|id| {
+            op.match_indices(&format!(" F{id}")).any(|(i, m)| {
+                op[i + m.len()..].chars().next().map(|c| !c.is_ascii_digit()).unwrap_or(true)
+            })
+        })
+    });
 
     let mut out = format!("{LEGEND}\n");
     for (i, f) in files.iter().enumerate() {
@@ -575,6 +600,10 @@ pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
     }
     if !kept_c.is_empty() {
         out.push_str(&format!("C {}\n", kept_c.join(" | ")));
+    }
+    let hashes: Vec<String> = now.iter().enumerate().map(|(i, h)| format!("F{}={}", i + 1, h)).collect();
+    if !hashes.is_empty() {
+        out.push_str(&format!("H {}\n", hashes.join(" ")));
     }
     // P9.3: runs of the same op are written as "N*op" (e.g. 3*R F1+). The parser expands them.
     let mut packed: Vec<String> = Vec::new();
@@ -933,5 +962,52 @@ mod next_tests {
         let second = build_card(&first, &[json!({"role": "user", "content": "more"}), json!({"role": "assistant", "content": "thanks"})]);
         assert!(second.contains("X I'll edit main.rs next"));
         assert!(crate::card::parse(&second).unwrap().next.is_some());
+    }
+}
+
+// P10.3: a cheap content fingerprint for the snapshot delta. Not cryptographic; only used to
+// notice that a file changed since the last compaction.
+pub(crate) fn file_hash(path: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            format!("{:x}", h.finish())
+        }
+        Err(_) => "missing".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read_call(i: usize, path: &str) -> Vec<Value> {
+        vec![
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("r{i}"), "type": "function", "function": {"name": "read_file", "arguments": json!({"path": path}).to_string()}}]}),
+            json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "fn x() {}"}),
+        ]
+    }
+
+    #[test]
+    fn unchanged_files_drop_their_ops_on_the_next_compaction() {
+        let dir = std::env::temp_dir().join("diet_snapshot_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let paths: Vec<String> = (0..15).map(|i| { let p = dir.join(format!("f{i}.rs")); std::fs::write(&p, format!("fn f{i}() {{}}\n")).unwrap(); p.display().to_string() }).collect();
+        // first compaction: every file read
+        let mut first_hist = vec![json!({"role": "user", "content": "work"})];
+        for (i, p) in paths.iter().enumerate() { first_hist.extend(read_call(i, p)); }
+        let first = build_card("", &first_hist);
+        // second compaction: only files 0-2 are touched; 3-14 are unchanged
+        let mut second_hist = vec![json!({"role": "user", "content": "more"})];
+        for i in 0..3 { second_hist.extend(read_call(100 + i, &paths[i])); }
+        let second = build_card(&first, &second_hist);
+        let ops_line = second.lines().find(|l| l.starts_with("ops ")).unwrap();
+        for i in 3..15 {
+            assert!(!ops_line.contains(&format!(" F{} ", i + 1)) && !ops_line.contains(&format!("R F{}+", i + 1)), "unchanged F{} kept: {ops_line}", i + 1);
+        }
+        assert!(crate::card::parse(&second).is_ok(), "{second}");
     }
 }

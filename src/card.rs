@@ -191,6 +191,11 @@ pub fn parse(text: &str) -> Result<Card, ParseError> {
         i += 1;
     }
 
+    // P10.3: optional snapshot line "H F1=hash ..." (see agent::build_card)
+    if lines.get(i).map(|l| l.starts_with("H ")).unwrap_or(false) {
+        i += 1;
+    }
+
     let ops_line = lines.get(i).ok_or(ParseError::MissingOps { line: i + 1 })?;
     let ops_text = ops_line.strip_prefix("ops ").ok_or(ParseError::MissingOps { line: i + 1 })?;
     i += 1;
