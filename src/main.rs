@@ -5,6 +5,7 @@ mod constraints;
 mod eviction;
 mod executor;
 mod history;
+mod quarantine;
 mod memory;
 mod toolgrammar;
 mod tools;
@@ -118,6 +119,9 @@ fn spawn_server(_cfg: &Config) -> std::io::Result<u32> {
     let cpu_moe = env_or("DIET_CPU_MOE", "40");
     let ctx = _cfg.ctx.to_string();
     let threads = env_or("DIET_THREADS", "8");
+    // P4.2: keep the first N prompt tokens on a context shift. Off by default: Qwen3.5 can't
+    // shift its KV cache in this llama.cpp build, so the setting has no effect (docs/attention-sinks.md).
+    let keep = env_or("DIET_KEEP", "0");
     let log = fs::File::create(logfile())?;
     let log_err = log.try_clone()?;
     // setsid: run llama-server in a new session (survives terminal close); its pid == server pid
@@ -131,7 +135,7 @@ fn spawn_server(_cfg: &Config) -> std::io::Result<u32> {
     let child = command
         .args(["--host", &host, "--port", &port, "-a", &_cfg.model, "--jinja",
                "-ngl", "99", "--n-cpu-moe", &cpu_moe, "-c", &ctx, "--parallel", "1", "-fa", "on",
-               "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "-t", &threads])
+               "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "-t", &threads, "--keep", &keep])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))

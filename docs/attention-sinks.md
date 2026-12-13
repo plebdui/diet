@@ -22,3 +22,20 @@ Build: llama.cpp `f74e2fa` (version 0.7.0-dev), as used by `llama-server` on thi
 
 - P4.1 result: **sink-like prefix keep is available in mainline.** Full StreamingLLM sinks are not.
 - P4.2 is worth doing as a prefix keep, not a full sink. It should be tested after the live run finishes, since the server restart would interrupt it.
+
+## Live result (P4.2)
+
+- Launch with `--keep 1700 --context-shift`, then an 8,000-token generation past the 27,648-token window.
+- Server log: `KV cache shifting is not supported for this context, disabling KV cache shifting`.
+- The generation stopped at the window with `truncated = 1`. No shift happened, so the kept prefix was never tested.
+- Cause: Qwen3.5-9B's memory in this llama.cpp build can't shift (`llama_memory_can_shift` is false).
+
+Decision: P4.2 can't be met for this model. `--keep` is off by default (`DIET_KEEP=0`) and `--context-shift` is not passed. Overflow is handled by compaction and eviction, which run before the window fills.
+
+## Dense test model (Yi-Coder-1.5B, port 8081)
+
+- Launch with `-c 4096 --keep 256 --context-shift` and generate 2,500 tokens past the window.
+- The server shifted once: `n_keep = 256, n_left = 3839, n_discard = 1919`. Generation completed.
+- Recall afterward: asked for the code given at the start (kept inside the first 256 tokens). The model did not return it, and its reply was unrelated.
+
+Conclusion: shifting runs mechanically on a dense model, but the model loses coherence after the shift. It isn't a reliable way to hold context. Compaction and eviction stay as the overflow path.

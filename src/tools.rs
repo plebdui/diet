@@ -361,6 +361,10 @@ pub fn build_tools() -> Value {
           "parameters":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"}},"required":["title","content"]}}},
         {"type":"function","function":{"name":"memory_delete","description":"Delete a memory note that is wrong or stale.",
           "parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}},
+        {"type":"function","function":{"name":"tool_find","description":"Find a tool file by part of its name. Lists path, size and hash. Does not run it.",
+          "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
+        {"type":"function","function":{"name":"tool_stage","description":"Copy a tool file into quarantine (not executable) and record its hash, so it can be inspected before use.",
+          "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
         {"type":"function","function":{"name":"self_build","description":"Compile your own source (~/diet) and, only if the build succeeds, install it to ~/.local/bin/diet, backing up the previous binary first. If the build fails, the installed binary is left untouched and the compiler error is returned. This is the ONLY way to deploy a change you made to your own source — never install a self-built binary by hand with bash.",
           "parameters":{"type":"object","properties":{},"required":[]}}},
         {"type":"function","function":{"name":"self_rollback","description":"Restore the previous diet binary from backup, undoing the last self_build install. Use this if a self-modification you just shipped turns out to be broken or behaves worse.",
@@ -384,6 +388,8 @@ pub fn dispatch(cfg: &Config, name: &str, args: &Value) -> String {
             args.get("all").and_then(|v| v.as_bool()).unwrap_or(false),
         ),
         "list_dir" => tool_ls(if s(args, "path").is_empty() { "." } else { s(args, "path") }),
+        "tool_find" => crate::quarantine::find_in(&crate::quarantine::default_search_dirs(), s(args, "query")),
+        "tool_stage" => crate::quarantine::stage(s(args, "path")),
         "memory_search" => memory::t_search(cfg, s(args, "query")),
         "memory_read" => memory::t_read(cfg, s(args, "title")),
         "memory_list" => memory::t_list(cfg),
@@ -450,7 +456,7 @@ mod schema_size {
 
 // P8.2/P8.3: send only the schemas likely to be needed this round. Core tools always;
 // others when recently used (last six messages) or when the last user message points at them.
-const CORE_TOOLS: &[&str] = &["read_file", "write_file", "edit_file", "bash", "list_dir"];
+const CORE_TOOLS: &[&str] = &["read_file", "write_file", "edit_file", "bash", "list_dir", "file", "search"];
 
 pub fn select_tools(all: &Value, messages: &[Value], escalated: bool) -> Value {
     if escalated || std::env::var("DIET_SCHEMA_DIET").map(|v| v == "0").unwrap_or(false) {
@@ -483,6 +489,10 @@ pub fn select_tools(all: &Value, messages: &[Value], escalated: bool) -> Value {
         for n in ["memory_search", "memory_read", "memory_list", "memory_save", "memory_append", "memory_delete"] {
             want.insert(n.to_string());
         }
+    }
+    if ["tool", "stage", "quarantine", "find"].iter().any(|k| last_user.contains(k)) {
+        want.insert("tool_find".to_string());
+        want.insert("tool_stage".to_string());
     }
     if ["build", "rollback", "self"].iter().any(|k| last_user.contains(k)) {
         want.insert("self_build".to_string());
@@ -542,5 +552,46 @@ mod background_tests {
         assert!(ok, "{out}");
         assert!(out.contains("started"));
         assert!(t0.elapsed() < Duration::from_secs(10), "took {:?}", t0.elapsed());
+    }
+}
+
+
+// P8.4: merged layout (DIET_MERGED=1). `file` covers read/edit/write; `search` covers glob and grep.
+// Calls are translated back to the separate tools before dispatch.
+pub fn merged_tools() -> Value {
+    json!([
+        {"type":"function","function":{"name":"file","description":"Work with a file on this machine. Use mode read to get a file's contents, mode edit to replace old text with new text in it, or mode write to write content into it.",
+          "parameters":{"type":"object","properties":{"mode":{"type":"string","enum":["read","edit","write"]},"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"content":{"type":"string"},"all":{"type":"boolean"}},"required":["mode","path"]}}},
+        {"type":"function","function":{"name":"search","description":"Find files by name (type=glob, pattern like *.rs) or text (type=grep, pattern) under path.",
+          "parameters":{"type":"object","properties":{"type":{"type":"string","enum":["glob","grep"]},"pattern":{"type":"string"},"path":{"type":"string"}},"required":["type","pattern","path"]}}},
+        {"type":"function","function":{"name":"bash","description":"Run a shell command and return its output.",
+          "parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}},
+        {"type":"function","function":{"name":"list_dir","description":"List a directory.",
+          "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
+    ])
+}
+
+pub fn merged_enabled() -> bool {
+    std::env::var("DIET_MERGED").map(|v| v == "1").unwrap_or(false)
+}
+
+// Translate a merged call into the separate tool it stands for.
+pub fn translate_merged(name: &str, args: &Value) -> (String, Value) {
+    match name {
+        "file" => match args["mode"].as_str().unwrap_or("read") {
+            "edit" => ("edit_file".into(), json!({"path": args["path"], "old": args["old"], "new": args["new"], "all": args["all"]})),
+            "write" => ("write_file".into(), json!({"path": args["path"], "content": args["content"]})),
+            _ => ("read_file".into(), json!({"path": args["path"]})),
+        },
+        "search" => {
+            let pat = args["pattern"].as_str().unwrap_or("");
+            let path = args["path"].as_str().filter(|p| !p.is_empty()).unwrap_or(".");
+            let cmd = match args["type"].as_str().unwrap_or("grep") {
+                "glob" => format!("find {path} -name '{pat}' -not -path '*/.git/*'"),
+                _ => format!("grep -rn -- '{pat}' {path}"),
+            };
+            ("bash".into(), json!({"cmd": cmd}))
+        }
+        other => (other.to_string(), args.clone()),
     }
 }

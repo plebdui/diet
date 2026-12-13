@@ -699,6 +699,7 @@ fn maybe_compact(cfg: &Config, msgs: &Shared, tx: &Sender<Ev>, fixed: i64) {
 
 pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
     let client = Config::client();
+    let tools = if tools::merged_enabled() { tools::merged_tools() } else { tools };
     let fixed = est_value(&tools);
     let mut escalated = false;
     for _ in 0..MAX_TOOL_ROUNDS {
@@ -755,10 +756,11 @@ pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
         for (i, tc) in calls.iter().enumerate() {
             match serde_json::from_str::<Value>(&tc.arguments) {
                 Ok(v) => {
+                    let (tname, v) = if tools::merged_enabled() { tools::translate_merged(&tc.name, &v) } else { (tc.name.clone(), v) };
                     let hint = v["cmd"].as_str().or_else(|| v["path"].as_str()).or_else(|| v["title"].as_str()).unwrap_or("");
                     let label = if hint.is_empty() { tc.name.clone() } else { format!("{}  {}", tc.name, hint) };
                     let _ = tx.send(Ev::Tool(label));
-                    batch.push((tc.name.clone(), v));
+                    batch.push((tname, v));
                     batch_idx.push(i);
                 }
                 Err(_) => {
