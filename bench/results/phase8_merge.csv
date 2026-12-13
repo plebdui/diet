@@ -1,0 +1,9 @@
+layout,task,passes,trials,schema_tokens_per_round
+separate,read,5,5,353
+separate,edit,5,5,353
+separate,glob,5,5,353
+separate,grep,5,5,353
+merged,read,0,5,386
+merged,edit,5,5,386
+merged,glob,5,5,386
+merged,grep,5,5,386
