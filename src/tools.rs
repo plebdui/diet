@@ -397,6 +397,12 @@ pub fn system_prompt(cfg: &Config) -> String {
         parts.push(t.trim().to_string());
     }
     parts.push(format!("Configured model ID: `{}`.", cfg.model));
+    if std::env::var("DIET_TOOLGRAMMAR").map(|v| v == "1").unwrap_or(false) {
+        parts.push("To call a tool, write <<CALL name {json}>> with a JSON object of arguments. Keys are always quoted, e.g. <<CALL read_file {\"path\": \"/home/you/notes.txt\"}>>. Close every call with >>. Several calls in one reply run together. Tools: read_file {path}; write_file {path, content}; edit_file {path, old, new, all?}; bash {cmd}; list_dir {path}; memory_search {query}; memory_read {title}; memory_list {}; memory_save {title, content, category?, related?, tags?}; memory_append {title, content}; memory_delete {title}; self_build {}; self_rollback {}. Write plain text for answers.".to_string());
+    }
+    // P5.3: batching instruction. Independent reads in one turn run in parallel.
+    parts.push("This is a terminal tool. Reply tersely: no greetings, no sign-offs, no restating the request, no explanations unless asked. Output the answer, then stop.".to_string());
+    parts.push("When you need several independent reads (e.g. three files), request them all in one turn, not one per turn. The harness runs read-only calls in parallel.".to_string());
     parts.join("\n\n---\n\n")
 }
 
@@ -407,5 +413,80 @@ mod schema_size {
         let v = super::build_tools();
         let chars = v.to_string().len();
         println!("P8.1 schema baseline: {} tools, {} chars, ~{} tokens (chars/3)", v.as_array().map(|a| a.len()).unwrap_or(0), chars, chars / 3);
+    }
+}
+
+// P8.2/P8.3: send only the schemas likely to be needed this round. Core tools always;
+// others when recently used (last six messages) or when the last user message points at them.
+const CORE_TOOLS: &[&str] = &["read_file", "write_file", "edit_file", "bash", "list_dir"];
+
+pub fn select_tools(all: &Value, messages: &[Value], escalated: bool) -> Value {
+    if escalated || std::env::var("DIET_SCHEMA_DIET").map(|v| v == "0").unwrap_or(false) {
+        return all.clone();
+    }
+    let mut want: std::collections::HashSet<String> = CORE_TOOLS.iter().map(|s| s.to_string()).collect();
+    for m in messages.iter().rev().take(6) {
+        if let Some(arr) = m["tool_calls"].as_array() {
+            for tc in arr {
+                if let Some(n) = tc["function"]["name"].as_str() {
+                    want.insert(n.to_string());
+                }
+            }
+        }
+    }
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"].as_str() == Some("user"))
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if ["memory", "note", "remember", "recall", "save"].iter().any(|k| last_user.contains(k)) {
+        for n in ["memory_search", "memory_read", "memory_list", "memory_save", "memory_append", "memory_delete"] {
+            want.insert(n.to_string());
+        }
+    }
+    if ["build", "rollback", "self"].iter().any(|k| last_user.contains(k)) {
+        want.insert("self_build".to_string());
+        want.insert("self_rollback".to_string());
+    }
+    let kept: Vec<Value> = all
+        .as_array()
+        .map(|a| a.iter().filter(|t| t["function"]["name"].as_str().map(|n| want.contains(n)).unwrap_or(false)).cloned().collect())
+        .unwrap_or_default();
+    json!(kept)
+}
+
+pub fn offered_names(tools: &Value) -> Vec<String> {
+    tools.as_array().map(|a| a.iter().filter_map(|t| t["function"]["name"].as_str().map(|s| s.to_string())).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod schema_diet_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn core_only_for_plain_question_and_memory_for_memory_question() {
+        let all = build_tools();
+        let plain = select_tools(&all, &[json!({"role": "user", "content": "what does this do"})], false);
+        let names = offered_names(&plain);
+        assert!(names.contains(&"read_file".to_string()));
+        assert!(!names.contains(&"memory_save".to_string()));
+        let mem = select_tools(&all, &[json!({"role": "user", "content": "save a note about this"})], false);
+        assert!(offered_names(&mem).contains(&"memory_save".to_string()));
+    }
+
+    #[test]
+    fn recently_used_tool_stays_offered() {
+        let all = build_tools();
+        let h = vec![json!({"role": "assistant", "content": null, "tool_calls": [{"id": "x", "type": "function", "function": {"name": "self_build", "arguments": "{}"}}]})];
+        assert!(offered_names(&select_tools(&all, &h, false)).contains(&"self_build".to_string()));
+    }
+
+    #[test]
+    fn escalation_offers_everything() {
+        let all = build_tools();
+        assert_eq!(offered_names(&select_tools(&all, &[], true)).len(), offered_names(&all).len());
     }
 }

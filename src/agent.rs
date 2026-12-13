@@ -243,6 +243,36 @@ fn log_prefix(messages: &[Value]) {
     }
 }
 
+// One round with the tool-call grammar (DIET_TOOLGRAMMAR=1). No native tool schemas are sent;
+// calls are read from <<CALL name {json}>> in the reply.
+fn grammar_turn(cfg: &Config, client: &reqwest::blocking::Client, messages: &[Value]) -> Result<(String, Vec<Call>), String> {
+    let payload = json!({
+        "model": cfg.model,
+        "messages": for_server(messages),
+        "stream": false,
+        "temperature": 0.2,
+        "cache_prompt": true,
+        "max_tokens": response_budget(messages).min(400),
+        "grammar": crate::toolgrammar::GRAMMAR,
+        "chat_template_kwargs": {"enable_thinking": false}
+    });
+    let resp = client.post(cfg.chat_url()).json(&payload).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("server returned {}", resp.status()));
+    }
+    let v: Value = resp.json().map_err(|e| e.to_string())?;
+    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    debug_line(&format!("llm grammar predicted_n={}", v["usage"]["completion_tokens"].as_i64().unwrap_or(0)));
+    let parsed = crate::toolgrammar::parse(&text);
+    let calls = parsed
+        .calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| Call { id: format!("gcall_{i}"), name, arguments })
+        .collect();
+    Ok((parsed.text, calls))
+}
+
 fn stream_turn(
     cfg: &Config,
     client: &reqwest::blocking::Client,
@@ -250,6 +280,7 @@ fn stream_turn(
     tools: &Value,
     tx: &Sender<Ev>,
 ) -> Result<(String, Vec<Call>), String> {
+    let t_build = std::time::Instant::now();
     let server_messages = for_server(messages);
     log_prefix(&server_messages);
     let payload = json!({
@@ -260,8 +291,15 @@ fn stream_turn(
         "stream": true,
         "temperature": 0.2,
         "cache_prompt": true,
-        "max_tokens": response_budget(messages)
+        "max_tokens": response_budget(messages),
+        // Qwen3.5 thinking can use the whole budget and leave no visible answer after tool
+        // results (7 of 20 runs). DIET_THINK=1 turns thinking back on.
+        "chat_template_kwargs": {"enable_thinking": std::env::var("DIET_THINK").map(|v| v == "1").unwrap_or(false)}
     });
+    let build_ms = t_build.elapsed().as_millis();
+    let t_send = std::time::Instant::now();
+    let mut first_ms: Option<u128> = None;
+    let mut last_timings: Option<Value> = None;
     // Retry transient transport errors (stale/closed keep-alive, server busy).
     let mut attempt = 0;
     let resp = loop {
@@ -302,6 +340,12 @@ fn stream_turn(
             Ok(o) => o,
             Err(_) => continue,
         };
+        if first_ms.is_none() {
+            first_ms = Some(t_send.elapsed().as_millis());
+        }
+        if obj.get("timings").is_some() {
+            last_timings = obj.get("timings").cloned();
+        }
         let delta = &obj["choices"][0]["delta"];
         if let Some(c) = delta["content"].as_str() {
             if !c.is_empty() {
@@ -326,6 +370,16 @@ fn stream_turn(
         }
     }
     note_reply_end();
+    let tm = |k: &str| last_timings.as_ref().and_then(|t| t[k].as_f64()).unwrap_or(0.0);
+    debug_line(&format!(
+        "llm build_ms={build_ms} first_ms={} prompt_ms={:.0} prompt_n={} predicted_ms={:.0} predicted_n={} total_ms={}",
+        first_ms.unwrap_or(0),
+        tm("prompt_ms"),
+        tm("prompt_n") as i64,
+        tm("predicted_ms"),
+        tm("predicted_n") as i64,
+        t_send.elapsed().as_millis()
+    ));
     let out: Vec<Call> = calls
         .into_values()
         .map(|(id, name, arguments)| Call { id, name, arguments })
@@ -646,11 +700,25 @@ fn maybe_compact(cfg: &Config, msgs: &Shared, tx: &Sender<Ev>, fixed: i64) {
 pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
     let client = Config::client();
     let fixed = est_value(&tools);
+    let mut escalated = false;
     for _ in 0..MAX_TOOL_ROUNDS {
         maybe_compact(&cfg, &msgs, &tx, fixed);
         trim_history(&cfg, &msgs, fixed);
         let snapshot = msgs.lock().unwrap().clone();
-        let (content, calls) = match stream_turn(&cfg, &client, &snapshot, &tools, &tx) {
+        let round_tools = tools::select_tools(&tools, &snapshot, escalated);
+        let offered = tools::offered_names(&round_tools);
+        debug_line(&format!("schemas offered={} of {}", offered.len(), tools::offered_names(&tools).len()));
+        let turn = if std::env::var("DIET_TOOLGRAMMAR").map(|v| v == "1").unwrap_or(false) {
+            grammar_turn(&cfg, &client, &snapshot).map(|(c, calls)| {
+                if !c.is_empty() {
+                    let _ = tx.send(Ev::Text(c.clone()));
+                }
+                (c, calls)
+            })
+        } else {
+            stream_turn(&cfg, &client, &snapshot, &round_tools, &tx)
+        };
+        let (content, calls) = match turn {
             Ok(r) => r,
             Err(e) => {
                 let _ = tx.send(Ev::Error(e));
@@ -658,6 +726,11 @@ pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
                 return;
             }
         };
+        // Fallback: a call to a tool that wasn't offered escalates the rest of the turn to the full set.
+        if !escalated && calls.iter().any(|c| !offered.contains(&c.name)) {
+            escalated = true;
+            debug_line("schema escalation: unoffered tool called");
+        }
         if calls.is_empty() {
             let _ = tx.send(Ev::TurnDone);
             return;
@@ -674,23 +747,35 @@ pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
         let content_val = if content.is_empty() { Value::Null } else { Value::String(content.clone()) };
         msgs.lock().unwrap().push(json!({"role":"assistant","content": content_val, "tool_calls": tool_calls_json}));
 
+        // Malformed JSON from the model: don't run the tool with empty arguments; tell the
+        // model to resend. Everything else runs as one batch (parallel when read-only).
+        let mut results: Vec<Option<String>> = vec![None; calls.len()];
+        let mut batch: Vec<(String, Value)> = Vec::new();
+        let mut batch_idx: Vec<usize> = Vec::new();
+        for (i, tc) in calls.iter().enumerate() {
+            match serde_json::from_str::<Value>(&tc.arguments) {
+                Ok(v) => {
+                    let hint = v["cmd"].as_str().or_else(|| v["path"].as_str()).or_else(|| v["title"].as_str()).unwrap_or("");
+                    let label = if hint.is_empty() { tc.name.clone() } else { format!("{}  {}", tc.name, hint) };
+                    let _ = tx.send(Ev::Tool(label));
+                    batch.push((tc.name.clone(), v));
+                    batch_idx.push(i);
+                }
+                Err(_) => {
+                    results[i] = Some(format!("[error: arguments for {} were not valid JSON; resend the call with one complete JSON object]", tc.name));
+                }
+            }
+        }
+        let read_only = batch.iter().all(|(n, _)| crate::executor::is_read_only(n));
+        let t0 = std::time::Instant::now();
+        let outs = crate::executor::run_batch(&batch, |name, args| tools::dispatch(&cfg, name, args));
+        debug_line(&format!("round calls={} batch={} read_only={} tool_ms={}", calls.len(), batch.len(), read_only, t0.elapsed().as_millis()));
+        for (i, out) in batch_idx.into_iter().zip(outs) {
+            results[i] = Some(out);
+        }
         for (i, tc) in calls.iter().enumerate() {
             let id = if tc.id.is_empty() { format!("call_{i}") } else { tc.id.clone() };
-            let args: Value = match serde_json::from_str(&tc.arguments) {
-                Ok(v) => v,
-                Err(_) => {
-                    // Malformed JSON from the model: don't run the tool with empty arguments.
-                    // Tell the model to resend the same call with valid JSON.
-                    let result = format!("[error: arguments for {} were not valid JSON; resend the call with one complete JSON object]", tc.name);
-                    let _ = tx.send(Ev::ToolResult(tc.name.clone(), result.clone()));
-                    msgs.lock().unwrap().push(json!({"role":"tool","tool_call_id": id, "content": result}));
-                    continue;
-                }
-            };
-            let hint = args["cmd"].as_str().or_else(|| args["path"].as_str()).or_else(|| args["title"].as_str()).unwrap_or("");
-            let label = if hint.is_empty() { tc.name.clone() } else { format!("{}  {}", tc.name, hint) };
-            let _ = tx.send(Ev::Tool(label));
-            let result = tools::dispatch(&cfg, &tc.name, &args);
+            let result = results[i].take().unwrap_or_default();
             let _ = tx.send(Ev::ToolResult(tc.name.clone(), result.clone()));
             msgs.lock().unwrap().push(json!({"role":"tool","tool_call_id": id, "content": result}));
         }

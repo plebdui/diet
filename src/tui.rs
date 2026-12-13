@@ -21,11 +21,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SPINNER: [char; 4] = ['◜', '◝', '◞', '◟'];
 const LOGO: [&str; 5] = [
-    "███  ███  ███  █    ███  ███  ███    █  ███",
-    "█ █  █ █  █ █  █    █    █    █ █    █  █  ",
-    "█ █  ██   ███  █    ██   █    █ █  ███  ██ ",
-    "█ █  █ █  █    █    █    █    █ █  █ █  █  ",
-    "███  █ █  █    ███  ███  ███  ███  ███  ███",
+    "██   ███  ███  ███",
+    "█ █   █   █     █ ",
+    "█ █   █   ██    █ ",
+    "█ █   █   █     █ ",
+    "██   ███  ███   █ ",
 ];
 
 const VIOLET: Color = Color::Rgb { r: 255, g: 255, b: 255 };
@@ -373,7 +373,7 @@ impl State {
                 put(out, x0, y0 + i, line, VIOLET, true)?;
             }
         }
-        let tag = "local coding · obsidian memory";
+        let tag = "local coding · text memory";
         put(out, (w.saturating_sub(tag.chars().count())) / 2, y0 + LOGO.len() + 1, tag, DIM, false)?;
         Ok(())
     }

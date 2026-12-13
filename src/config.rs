@@ -63,14 +63,13 @@ impl Config {
         self.api == "http://127.0.0.1:8080/v1"
     }
 
-    // Fresh connection per request: llama.cpp closes idle keep-alive sockets,
-    // and reusing a dead one throws "error sending request for url".
+    // P7.4: connections are reused by default (DIET_KEEPALIVE=0 turns it off). llama.cpp can close
+    // an idle socket and the next request then fails; the retry loop covers that case.
     pub fn client() -> reqwest::blocking::Client {
-        reqwest::blocking::Client::builder()
-            .pool_max_idle_per_host(0)
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+        let keep = std::env::var("DIET_KEEPALIVE").map(|v| v != "0").unwrap_or(true);
+        let builder = reqwest::blocking::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+        let builder = if keep { builder } else { builder.pool_max_idle_per_host(0) };
+        builder.build().unwrap_or_else(|_| reqwest::blocking::Client::new())
     }
 }
 

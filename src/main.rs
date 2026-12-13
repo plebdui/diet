@@ -6,6 +6,7 @@ mod eviction;
 mod executor;
 mod history;
 mod memory;
+mod toolgrammar;
 mod tools;
 mod tui;
 mod verify;

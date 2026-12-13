@@ -1,0 +1,16 @@
+# Tool-call grammar (P11 step 1). Normal text is free; each tool call is
+# <<CALL name {json args}>>. Only these tool names and JSON object args are allowed.
+root ::= (plain | call)*
+
+plain ::= ([^<] | "<" [^<])+
+
+call ::= "<<CALL " name " " args ">>"
+
+name ::= "read_file" | "write_file" | "edit_file" | "bash" | "list_dir" | "memory_search" | "memory_read" | "memory_list" | "memory_save" | "memory_append" | "memory_delete" | "self_build" | "self_rollback"
+
+args ::= "{" ws (pair (ws "," ws pair)*)? ws "}"
+pair ::= string ws ":" ws value
+value ::= string | number | "true" | "false" | "null"
+string ::= "\"" ([^"\\\n] | "\\" ["\\/nrt])* "\""
+number ::= "-"? [0-9]+ ("." [0-9]+)?
+ws ::= [ \t]*
