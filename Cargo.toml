@@ -1,12 +1,12 @@
 [package]
-name = "orplecode"
+name = "diet"
 version = "1.0.0"
 edition = "2021"
 description = "Native terminal coding agent for a local llama.cpp server, with Obsidian long-term memory"
 license = "MIT"
 
 [[bin]]
-name = "orple"
+name = "diet"
 path = "src/main.rs"
 
 [dependencies]
@@ -14,6 +14,7 @@ reqwest = { version = "0.12.9", default-features = false, features = ["blocking"
 serde = { version = "1.0.215", features = ["derive"] }
 serde_json = "1.0.133"
 crossterm = "0.28.1"
+regex = "1.11.1"
 
 [profile.release]
 opt-level = 2

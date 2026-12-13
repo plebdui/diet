@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::memory;
 use crate::tools;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -10,9 +10,17 @@ use std::sync::{Arc, Mutex};
 pub type Shared = Arc<Mutex<Vec<Value>>>;
 
 const MAX_TOOL_ROUNDS: usize = 40;
-const CTX_WINDOW: usize = 24576;
-const COMPACT_AT: usize = (0.75 * CTX_WINDOW as f64) as usize;
-const KEEP_RECENT_TOOLS: usize = 4; // newest tool outputs kept full; older ones stubbed
+const TRIGGER_PCT: i64 = 70;
+const KEEP_RECENT_TOOLS: usize = 4;
+const PIN_PREFIX: &str = "⟪pinned requests⟫";
+const STATE_PREFIX: &str = "⟪working memory⟫";
+const PIN_CAP_CHARS: usize = 3000;
+const PIN_ITEM_CHARS: usize = 400;
+const TOOL_OUT_CHARS: usize = 240;
+const TEXT_CHARS: usize = 1200;
+const OPS_CAP: usize = 2400;
+const MIN_FREED_TOKENS: i64 = 1000;
+pub(crate) const LEGEND: &str ="L R read W write E edit B bash S list M memory ?other; +ok !err; Fn file; G goal; N note";
 
 pub enum Ev {
     Text(String),
@@ -31,17 +39,81 @@ struct Call {
     arguments: String,
 }
 
-fn est_tokens(messages: &[Value]) -> i64 {
-    serde_json::to_string(messages).map(|s| (s.len() / 4) as i64).unwrap_or(0)
+// Code and JSON tokenize denser than prose, so 3 chars/token keeps the estimate on the safe side.
+pub fn est_tokens(messages: &[Value]) -> i64 {
+    serde_json::to_string(messages).map(|s| (s.len() / 3) as i64).unwrap_or(0)
+}
+
+pub fn est_value(v: &Value) -> i64 {
+    (v.to_string().len() / 3) as i64
+}
+
+fn trigger(cfg: &Config) -> i64 {
+    cfg.ctx_window() as i64 * TRIGGER_PCT / 100
+}
+
+fn content_of(m: &Value) -> &str {
+    m["content"].as_str().unwrap_or("")
+}
+
+fn is_marker(m: &Value, prefix: &str) -> bool {
+    m["role"].as_str() == Some("system") && content_of(m).starts_with(prefix)
+}
+
+fn head_chars(s: &str, n: usize) -> String {
+    let mut out: String = s.chars().take(n).collect();
+    if s.chars().count() > n {
+        out.push('…');
+    }
+    out
+}
+
+fn one_line(s: &str, n: usize) -> String {
+    head_chars(&s.replace('\n', " / "), n)
+}
+
+// One definition of "this tool result failed", shared by the card builder and the verifier.
+// Tools mark failures with a bracketed prefix, e.g. "[error: old string not found]" or
+// "[build ok, but install failed: …]". Successful output is raw file or command text and can
+// contain the word "error" anywhere, so only the bracketed head is checked.
+pub(crate) fn looks_failed(res: &str) -> bool {
+    let head: String = res.chars().take(100).collect();
+    let h = head.to_lowercase();
+    h.starts_with('[') && (h.contains("error") || h.contains("failed") || h.contains("not found") || h.contains("unknown tool"))
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::looks_failed;
+
+    #[test]
+    fn source_text_mentioning_error_is_not_a_failure() {
+        assert!(!looks_failed("use crate::config::Config;\nlet e = Error::new();"));
+        assert!(!looks_failed("fn main() { println!(\"error\"); }"));
+    }
+
+    #[test]
+    fn bracketed_tool_errors_are_failures() {
+        assert!(looks_failed("[error: old string not found]"));
+        assert!(looks_failed("[build ok, but install failed: disk full]"));
+        assert!(looks_failed("[unknown tool nope]"));
+    }
+}
+
+// Text inside a card op entry must not contain the entry separator or the quote
+// characters that delimit targets, or the card stops parsing.
+fn op_text(s: &str, n: usize) -> String {
+    one_line(s, n).replace(['|', '`', '"'], "'")
 }
 
 // Within a single turn the tool loop keeps appending tool outputs (file reads,
 // command output) and never compacts, so a big file read twice can overflow the
 // context -> server 500. Stub out the OLDEST tool outputs, keeping the most recent
 // ones full (the current file view) and preserving tool_call/result pairing.
-fn trim_history(cfg: &Config, msgs: &Shared) {
+fn trim_history(cfg: &Config, msgs: &Shared, fixed: i64) {
+    let limit = trigger(cfg) - fixed;
     let mut g = msgs.lock().unwrap();
-    if est_tokens(&g) < COMPACT_AT as i64 {
+    if est_tokens(&g) < limit {
         return;
     }
     let tool_idx: Vec<usize> = g
@@ -62,9 +134,112 @@ fn trim_history(cfg: &Config, msgs: &Shared) {
         g[i]["content"] = json!(format!(
             "[earlier output saved to memory \"{title}\" to keep context small — memory_read it if you need it again]"
         ));
-        if est_tokens(&g) < COMPACT_AT as i64 {
+        if est_tokens(&g) < limit {
             break;
         }
+    }
+}
+
+// P9.2 response budgeting. Budget by what the last message was. Safety valve: after three
+// replies in a row cut off at the budget, budgeting is off for the rest of the process.
+static TRUNCATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRUNC_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUDGET_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn response_budget(messages: &[Value]) -> u32 {
+    if BUDGET_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return 4096;
+    }
+    let last = messages.last();
+    match last.map(|m| m["role"].as_str().unwrap_or("")) {
+        Some("tool") => {
+            if crate::agent::looks_failed(content_of(last.unwrap())) {
+                500
+            } else {
+                300
+            }
+        }
+        Some("user") => 1000,
+        _ => 600,
+    }
+}
+
+// Called after each reply: tracks cut-off replies for the safety valve.
+fn note_reply_end() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if TRUNCATED.swap(false, Relaxed) {
+        if TRUNC_STREAK.fetch_add(1, Relaxed) + 1 >= 3 {
+            BUDGET_OFF.store(true, Relaxed);
+        }
+    } else {
+        TRUNC_STREAK.store(0, Relaxed);
+    }
+}
+
+// Some chat templates (Qwen3.5) accept exactly one system message, at the start.
+// Diet keeps system blocks where they were added; fold them into one leading
+// message for the request only, so the stored history is unchanged.
+// Zone A+B (system prompt, pinned requests, state card) is the stable prefix that
+// llama.cpp can reuse across turns (cache_prompt). Per-turn recall blocks are moved
+// out of the prefix into the latest user message so they can't break reuse.
+const RECALL_PREFIX: &str = "⟪relevant memory⟫";
+
+fn for_server(messages: &[Value]) -> Vec<Value> {
+    let mut stable: Vec<&str> = Vec::new();
+    let mut recall: Vec<&str> = Vec::new();
+    let mut rest: Vec<Value> = Vec::new();
+    for m in messages {
+        if m["role"].as_str() == Some("system") {
+            let c = content_of(m);
+            if c.starts_with(RECALL_PREFIX) {
+                recall.push(c);
+            } else {
+                stable.push(c);
+            }
+        } else {
+            rest.push(m.clone());
+        }
+    }
+    if !recall.is_empty() {
+        if let Some(u) = rest.iter_mut().rev().find(|m| m["role"].as_str() == Some("user")) {
+            let text = format!("{}\n\n{}", recall.join("\n\n"), content_of(u));
+            u["content"] = json!(text);
+        }
+    }
+    let mut out = vec![json!({"role":"system","content": stable.join("\n\n---\n\n")})];
+    out.extend(rest);
+    out
+}
+
+// Debug lines go to a file, never stdout, because the TUI owns the terminal.
+fn debug_line(msg: &str) {
+    if std::env::var("DIET_DEBUG").is_err() {
+        return;
+    }
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join(".local/share/diet/debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+// Debug aid: the prefix size llama.cpp can reuse. Written to a file, never stdout,
+// because the TUI owns the terminal.
+fn log_prefix(messages: &[Value]) {
+    if std::env::var("DIET_DEBUG").is_err() {
+        return;
+    }
+    let stable_chars: usize = messages
+        .iter()
+        .take_while(|m| m["role"].as_str() == Some("system"))
+        .map(|m| content_of(m).len())
+        .sum();
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join(".local/share/diet/debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "prefix_stable_tokens: {}", stable_chars / 3);
     }
 }
 
@@ -75,13 +250,17 @@ fn stream_turn(
     tools: &Value,
     tx: &Sender<Ev>,
 ) -> Result<(String, Vec<Call>), String> {
+    let server_messages = for_server(messages);
+    log_prefix(&server_messages);
     let payload = json!({
         "model": cfg.model,
-        "messages": messages,
+        "messages": server_messages,
         "tools": tools,
         "tool_choice": "auto",
         "stream": true,
-        "temperature": 0.2
+        "temperature": 0.2,
+        "cache_prompt": true,
+        "max_tokens": response_budget(messages)
     });
     // Retry transient transport errors (stale/closed keep-alive, server busy).
     let mut attempt = 0;
@@ -113,6 +292,9 @@ fn stream_turn(
             Some(d) => d,
             None => continue,
         };
+        if data.contains("\"finish_reason\":\"length\"") || data.contains("\"finish_reason\": \"length\"") {
+            TRUNCATED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if data == "[DONE]" {
             break;
         }
@@ -143,6 +325,7 @@ fn stream_turn(
             }
         }
     }
+    note_reply_end();
     let out: Vec<Call> = calls
         .into_values()
         .map(|(id, name, arguments)| Call { id, name, arguments })
@@ -150,6 +333,7 @@ fn stream_turn(
     Ok((content, out))
 }
 
+// Readable transcript, written to short-term memory when compacting so nothing is lost.
 fn format_transcript(old: &[Value]) -> String {
     let mut transcript = String::new();
     for m in old {
@@ -160,35 +344,207 @@ fn format_transcript(old: &[Value]) -> String {
                 .map(|tc| tc["function"]["name"].as_str().unwrap_or("?").to_string())
                 .collect();
             format!("(ran tools: {})", names.join(", "))
+        } else if role == "tool" {
+            head_chars(content_of(m), TOOL_OUT_CHARS)
         } else {
-            m["content"].as_str().unwrap_or("").to_string()
+            head_chars(content_of(m), TEXT_CHARS)
         };
         transcript.push_str(&format!("{role}: {c}\n"));
     }
     transcript
 }
 
-fn summarize(cfg: &Config, client: &reqwest::blocking::Client, transcript: &str) -> Result<String, String> {
-    let mut transcript = transcript.to_string();
-    if transcript.len() > 12000 {
-        transcript.truncate(12000);
+// The user's own words survive compaction verbatim. They are never reduced to a
+// card, since that is where constraints get dropped.
+fn merge_pins(prior: &str, rest: &[Value]) -> Option<String> {
+    let mut items: Vec<String> = prior
+        .lines()
+        .filter_map(|l| l.strip_prefix("- ").map(|s| s.to_string()))
+        .collect();
+    for m in rest {
+        if m["role"].as_str() != Some("user") {
+            continue;
+        }
+        let item = one_line(content_of(m), PIN_ITEM_CHARS);
+        if !item.is_empty() && !items.contains(&item) {
+            items.push(item);
+        }
     }
-    let payload = json!({
-        "model": cfg.model, "stream": false, "temperature": 0.2, "max_tokens": 500,
-        "messages": [
-            {"role":"system","content":"Summarize the conversation so far into tight notes: decisions made, facts established, what was done, files changed, and open threads. Bullet points, no fluff."},
-            {"role":"user","content": transcript}
-        ]
-    });
-    let resp = client.post(cfg.chat_url()).json(&payload).send().map_err(|e| e.to_string())?;
-    let v: Value = resp.json().map_err(|e| e.to_string())?;
-    Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string())
+    if items.is_empty() {
+        return None;
+    }
+    // Stated rules are always kept; other requests fill the cap, newest first.
+    let mut keep = vec![false; items.len()];
+    let mut total = 0;
+    for i in (0..items.len()).rev() {
+        if crate::constraints::is_priority(&items[i]) {
+            keep[i] = true;
+        }
+    }
+    for i in (0..items.len()).rev() {
+        if keep[i] {
+            continue;
+        }
+        total += items[i].chars().count() + 3;
+        if total > PIN_CAP_CHARS {
+            break;
+        }
+        keep[i] = true;
+    }
+    let kept: Vec<String> = items.iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, s)| s.clone()).collect();
+    let mut out = format!("{PIN_PREFIX} the user's own earlier messages, verbatim. Their rules and constraints still apply:\n");
+    for item in kept {
+        out.push_str(&format!("- {item}\n"));
+    }
+    Some(out)
 }
 
-fn maybe_compact(cfg: &Config, client: &reqwest::blocking::Client, msgs: &Shared, tx: &Sender<Ev>) {
+fn op_code(name: &str) -> char {
+    match name {
+        "read_file" => 'R',
+        "write_file" => 'W',
+        "edit_file" => 'E',
+        "bash" | "self_build" | "self_rollback" => 'B',
+        "list_dir" => 'S',
+        n if n.starts_with("memory_") => 'M',
+        _ => '?',
+    }
+}
+
+// Code-built state card: no model call, so nothing in it can be misreported.
+// Format: legend line, "Fn path" lines, "G" goal, "ops" as "op target status | ...",
+// "N" last assistant note. Prior card is parsed and carried forward.
+pub(crate) fn build_card(prior: &str, rest: &[Value]) -> String {
+    let mut files: Vec<String> = Vec::new();
+    let mut goal = String::new();
+    let mut note = String::new();
+    let mut ops: Vec<String> = Vec::new();
+    let mut constraints: Vec<String> = Vec::new();
+    for l in prior.lines() {
+        if let Some(r) = l.strip_prefix('F') {
+            if let Some((_, p)) = r.split_once(' ') {
+                files.push(p.to_string());
+            }
+        } else if let Some(c) = l.strip_prefix("C ") {
+            constraints = c.split(" | ").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+        } else if let Some(g) = l.strip_prefix("G ") {
+            goal = g.to_string();
+        } else if let Some(n) = l.strip_prefix("N ") {
+            note = n.to_string();
+        } else if let Some(o) = l.strip_prefix("ops ") {
+            ops = o.split(" | ").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+        }
+    }
+
+    let mut results: HashMap<String, String> = HashMap::new();
+    for m in rest {
+        if m["role"].as_str() == Some("tool") {
+            let id = m["tool_call_id"].as_str().unwrap_or("").to_string();
+            results.insert(id, content_of(m).to_string());
+        }
+    }
+    for m in rest {
+        match m["role"].as_str() {
+            Some("user") => {
+                goal = one_line(content_of(m), 120);
+                for c in crate::constraints::extract(content_of(m)) {
+                    let k = crate::constraints::key(&c);
+                    if !constraints.iter().any(|x| crate::constraints::key(x) == k) {
+                        constraints.push(c);
+                    }
+                }
+            }
+            Some("assistant") => {
+                if let Some(calls) = m["tool_calls"].as_array() {
+                    for tc in calls {
+                        let id = tc["id"].as_str().unwrap_or("");
+                        let name = tc["function"]["name"].as_str().unwrap_or("?");
+                        let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+                        let target = if let Some(p) = args["path"].as_str() {
+                            let idx = match files.iter().position(|f| f == p) {
+                                Some(i) => i,
+                                None => {
+                                    files.push(p.to_string());
+                                    files.len() - 1
+                                }
+                            };
+                            format!(" F{}", idx + 1)
+                        } else if let Some(c) = args["cmd"].as_str() {
+                            format!(" `{}`", op_text(c, 40))
+                        } else if let Some(t) = args["title"].as_str() {
+                            format!(" \"{}\"", op_text(t, 40))
+                        } else {
+                            String::new()
+                        };
+                        let res = results.get(id).map(|s| s.as_str()).unwrap_or("");
+                        let status = if looks_failed(res) { format!("!{}", op_text(res, 60)) } else { "+".to_string() };
+                        ops.push(format!("{}{}{}", op_code(name), target, status));
+                    }
+                } else if !content_of(m).is_empty() {
+                    note = one_line(content_of(m), 120);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = 0;
+    for o in ops.iter().rev() {
+        total += o.chars().count() + 3;
+        if total > OPS_CAP {
+            break;
+        }
+        kept.push(o.clone());
+    }
+    kept.reverse();
+
+    let mut out = format!("{LEGEND}\n");
+    for (i, f) in files.iter().enumerate() {
+        out.push_str(&format!("F{} {}\n", i + 1, f));
+    }
+    out.push_str(&format!("G {goal}\n"));
+    let (kept_c, dropped_c) = crate::constraints::cap(constraints);
+    if !dropped_c.is_empty() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/diet/card-errors.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "constraints over cap, dropped: {dropped_c:?}");
+        }
+    }
+    if !kept_c.is_empty() {
+        out.push_str(&format!("C {}\n", kept_c.join(" | ")));
+    }
+    out.push_str(&format!("ops {}\n", kept.join(" | ")));
+    if !note.is_empty() {
+        out.push_str(&format!("N {note}\n"));
+    }
+    out
+}
+
+// Safety net: a card that doesn't parse is logged and the previous card is kept.
+// The card is code-built, so this should never fire; it guards against builder bugs.
+pub(crate) fn checked_card(prior: &str, candidate: String) -> String {
+    match crate::card::parse(&candidate) {
+        Ok(_) => candidate,
+        Err(e) => {
+            let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join(".local/share/diet/card-errors.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                use std::io::Write;
+                let _ = writeln!(f, "invalid card ({e}); kept previous card\n{candidate}\n---");
+            }
+            prior.to_string()
+        }
+    }
+}
+
+fn maybe_compact(cfg: &Config, msgs: &Shared, tx: &Sender<Ev>, fixed: i64) {
     let (before, cut, middle) = {
-        let g = msgs.lock().unwrap();
-        if est_tokens(&g) < COMPACT_AT as i64 {
+        let mut g = msgs.lock().unwrap();
+        let before = est_tokens(&g) + fixed;
+        if before < trigger(cfg) {
             return;
         }
         let user_idx: Vec<usize> = g
@@ -200,41 +556,99 @@ fn maybe_compact(cfg: &Config, client: &reqwest::blocking::Client, msgs: &Shared
         if user_idx.len() < 3 {
             return;
         }
+        // Keep the last two user turns verbatim; everything before them is compacted.
         let cut = user_idx[user_idx.len() - 3];
         if cut <= 1 {
             return;
         }
-        (est_tokens(&g), cut, g[1..cut].to_vec())
+        // Eviction first (DIET_EVICTION=0 disables it): stale and bulky tool outputs
+        // before the protected turns. If that alone brings the context under the trigger,
+        // no card is built.
+        if std::env::var("DIET_EVICTION").map(|v| v != "0").unwrap_or(true) {
+            let report = crate::eviction::evict(&mut g[..], trigger(cfg) - fixed, cut);
+            if report.after + fixed < trigger(cfg) {
+                debug_line(&format!("compact path=eviction freed={}", (before - report.after - fixed).max(0)));
+                let _ = tx.send(Ev::Compacted((before - report.after - fixed).max(0)));
+                return;
+            }
+        }
+        (before, cut, g[1..cut].to_vec())
     };
+    let prior_pins = middle.iter().find(|m| is_marker(m, PIN_PREFIX)).map(|m| content_of(m).to_string()).unwrap_or_default();
+    let prior_state = middle.iter().find(|m| is_marker(m, STATE_PREFIX)).map(|m| content_of(m).to_string()).unwrap_or_default();
+    let rest: Vec<Value> = middle
+        .iter()
+        .filter(|m| !is_marker(m, PIN_PREFIX) && !is_marker(m, STATE_PREFIX))
+        .cloned()
+        .collect();
+
+    let state = checked_card(&prior_state, build_card(&prior_state, &rest));
+    // Verify against the workspace and the raw history; repair what can be repaired,
+    // otherwise keep the previous card. Every event is logged.
+    let state = match crate::card::parse(&state) {
+        Ok(parsed) => {
+            let ws = std::env::current_dir().unwrap_or_default();
+            let issues = crate::verify::verify(&parsed, &ws, &rest);
+            if issues.is_empty() {
+                state
+            } else {
+                let log_path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join(".local/share/diet/card-errors.log");
+                let fixed = crate::verify::repair_and_check(&parsed, &ws, &rest);
+                let line = match &fixed {
+                    Some(_) => format!("card issues repaired: {issues:?}"),
+                    None => format!("card issues not repairable, kept previous card: {issues:?}"),
+                };
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{line}");
+                }
+                match fixed {
+                    Some(c) => crate::card::render(&c),
+                    None => prior_state.clone(),
+                }
+            }
+        }
+        Err(_) => state,
+    };
+    let pins = merge_pins(&prior_pins, &rest);
+    // Skip when the card would not actually free space (e.g. the compacted middle is
+    // tiny because the growth is inside the current turn). Otherwise every round
+    // would rewrite the card and gain nothing.
+    let kept = est_tokens(&[json!({"role":"system","content": state.clone()})])
+        + pins.as_ref().map_or(0, |p| (p.len() / 3) as i64);
+    if est_tokens(&rest) - kept < MIN_FREED_TOKENS {
+        return;
+    }
     let _ = tx.send(Ev::Compacting);
-    let transcript = format_transcript(&middle);
-    // Save the full pre-summary transcript to short-term memory before it's
-    // discarded, so compacting loses nothing permanently — memory_read it
-    // back if the inline summary turns out not to be enough.
-    let title = memory::offload_working(cfg, &transcript);
-    let summ = match summarize(cfg, client, &transcript) {
-        Ok(s) if !s.is_empty() => s,
-        _ => return,
-    };
+    // Full transcript goes to short-term memory before it is discarded.
+    let title = memory::offload_working(cfg, &format_transcript(&rest));
+
     let mut g = msgs.lock().unwrap();
     if cut >= g.len() {
         return;
     }
     let mut rebuilt = vec![g[0].clone()];
+    if let Some(p) = pins {
+        rebuilt.push(json!({"role":"system","content": p}));
+    }
     rebuilt.push(json!({"role":"system","content": format!(
-        "⟪working memory⟫ conversation so far (full transcript saved to memory \"{title}\" if you need more detail):\n{summ}"
+        "{STATE_PREFIX} earlier work (transcript in memory \"{title}\"); pinned lines are the user's own words:\n{state}"
     )}));
     rebuilt.extend_from_slice(&g[cut..]);
-    let after = est_tokens(&rebuilt);
+    let after = est_tokens(&rebuilt) + fixed;
     *g = rebuilt;
+    debug_line(&format!("compact path=card freed={}", (before - after).max(0)));
+    debug_line(&format!("card dump:\n{state}\n--- end card"));
     let _ = tx.send(Ev::Compacted((before - after).max(0)));
 }
 
 pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
     let client = Config::client();
-    maybe_compact(&cfg, &client, &msgs, &tx);
+    let fixed = est_value(&tools);
     for _ in 0..MAX_TOOL_ROUNDS {
-        trim_history(&cfg, &msgs);
+        maybe_compact(&cfg, &msgs, &tx, fixed);
+        trim_history(&cfg, &msgs, fixed);
         let snapshot = msgs.lock().unwrap().clone();
         let (content, calls) = match stream_turn(&cfg, &client, &snapshot, &tools, &tx) {
             Ok(r) => r,
@@ -262,7 +676,17 @@ pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
 
         for (i, tc) in calls.iter().enumerate() {
             let id = if tc.id.is_empty() { format!("call_{i}") } else { tc.id.clone() };
-            let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+            let args: Value = match serde_json::from_str(&tc.arguments) {
+                Ok(v) => v,
+                Err(_) => {
+                    // Malformed JSON from the model: don't run the tool with empty arguments.
+                    // Tell the model to resend the same call with valid JSON.
+                    let result = format!("[error: arguments for {} were not valid JSON; resend the call with one complete JSON object]", tc.name);
+                    let _ = tx.send(Ev::ToolResult(tc.name.clone(), result.clone()));
+                    msgs.lock().unwrap().push(json!({"role":"tool","tool_call_id": id, "content": result}));
+                    continue;
+                }
+            };
             let hint = args["cmd"].as_str().or_else(|| args["path"].as_str()).or_else(|| args["title"].as_str()).unwrap_or("");
             let label = if hint.is_empty() { tc.name.clone() } else { format!("{}  {}", tc.name, hint) };
             let _ = tx.send(Ev::Tool(label));
@@ -276,13 +700,13 @@ pub fn run_agent(cfg: Config, msgs: Shared, tools: Value, tx: Sender<Ev>) {
     let _ = tx.send(Ev::TurnDone);
 }
 
-// Non-interactive single turn: `orplecode run "<prompt>"`. Prints the reply to
+// Non-interactive single turn: `diet run "<prompt>"`. Prints the reply to
 // stdout and tool/error activity to stderr; exit code 1 if the turn errored.
 pub fn run_once(cfg: &Config, prompt: &str) -> i32 {
     use std::io::Write;
     let sys = tools::system_prompt(cfg);
     let mut init = vec![json!({"role":"system","content":sys})];
-    let hits = memory::search_notes(cfg, prompt, 2);
+    let hits = memory::auto_recall(cfg, prompt, 2);
     if !hits.is_empty() {
         let mut block = String::from("⟪relevant memory⟫ for this task:\n\n");
         for n in &hits {
@@ -312,4 +736,61 @@ pub fn run_once(cfg: &Config, prompt: &str) -> i32 {
     let _ = worker.join();
     println!();
     if had_error { 1 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sys(c: &str) -> Value {
+        json!({"role": "system", "content": c})
+    }
+
+    fn user(c: &str) -> Value {
+        json!({"role": "user", "content": c})
+    }
+
+    #[test]
+    fn invalid_card_falls_back_to_previous_card() {
+        let good = format!("{}\nG goal\nops \n", crate::agent::LEGEND);
+        let kept = checked_card(&good, "not a card".to_string());
+        assert_eq!(kept, good);
+        assert_eq!(checked_card(&good, good.clone()), good);
+    }
+
+    #[test]
+    fn stable_prefix_identical_across_different_user_turns() {
+        let a = for_server(&[sys("SYSTEM"), sys("⟪relevant memory⟫ note A"), user("first question")]);
+        let b = for_server(&[sys("SYSTEM"), sys("⟪relevant memory⟫ note B"), user("second question")]);
+        assert_eq!(a[0]["content"], b[0]["content"]);
+    }
+
+    #[test]
+    fn recall_is_moved_into_latest_user_message() {
+        let s = for_server(&[sys("SYSTEM"), sys("⟪relevant memory⟫ X"), user("hello")]);
+        assert_eq!(s[0]["content"], "SYSTEM");
+        assert!(s.last().unwrap()["content"].as_str().unwrap().starts_with("⟪relevant memory⟫ X"));
+    }
+
+    #[test]
+    fn state_card_stays_in_stable_prefix() {
+        let s = for_server(&[sys("SYSTEM"), sys("⟪working memory⟫ card"), user("hi")]);
+        assert!(s[0]["content"].as_str().unwrap().contains("⟪working memory⟫ card"));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn budget_follows_last_message_type() {
+        let user = json!({"role": "user", "content": "hi"});
+        let ok_tool = json!({"role": "tool", "content": "fn main() {}"});
+        let err_tool = json!({"role": "tool", "content": "[error: no such file]"});
+        assert_eq!(response_budget(&[user.clone()]), 1000);
+        assert_eq!(response_budget(&[user.clone(), ok_tool]), 300);
+        assert_eq!(response_budget(&[user, err_tool]), 500);
+        assert_eq!(response_budget(&[json!({"role": "assistant", "content": "x"})]), 600);
+    }
 }

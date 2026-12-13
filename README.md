@@ -1,46 +1,53 @@
-# orplecode
+# Diet
 
-A native terminal coding agent for a **local** llama.cpp server, with **Obsidian long-term memory**. Rust rewrite of the original Python/curses tool — one static binary, no runtime deps.
+Diet is a Rust terminal coding agent. It sends chat-completion requests to an OpenAI-compatible server, streams replies, and lets the model use shell, file, and Obsidian memory tools. The default setup runs a local llama.cpp server.
 
-It talks straight to an OpenAI-compatible endpoint (llama.cpp `llama-server`), drives real work through tools (shell, file read/write/edit), and uses an Obsidian vault as a persistent brain.
+## Project map
 
-## Features
-
-- **Full-screen TUI** (crossterm): title bar, scrolling message pane, bordered input, status bar, purple theme, transparent background.
-- **Streaming + tool-calling** agent loop: `bash`, `read_file`, `write_file`, `edit_file`, `list_dir`.
-- **Obsidian long-term memory** as Markdown notes under `<vault>/orplecode-memory/`:
-  - `memory_search / memory_read / memory_list / memory_save / memory_append / memory_delete`
-  - near-duplicate detection (updates instead of duplicating), mtime-cached reads
-  - a linked **Memory Map** hub + per-category grouping
-- **Automatic retrieval** — every message auto-searches the vault and injects the relevant notes into context, so memory is always consulted.
-- **Context compaction** — when the conversation nears the context limit, the oldest turns are summarized into in-session working memory (never written to the vault).
-- **Live stats** — memory count, tokens/sec, context used, current action, and an inline memory-activity log.
+The source is intentionally kept as a standard Cargo project: `Cargo.toml`, `Cargo.lock`, and focused modules in `src/`. The linked Obsidian notes provide the visual project map: open **Diet Project** in `~/Documents/Obsidian Vault/diet-memory/` and follow its links to the agent, model setup, tools, memory, and TUI notes.
 
 ## Build
 
-```
+```sh
 cargo build --release
 ```
 
 ## Run
 
-```
-orple serve      # start the llama-server backend
-orple            # launch the TUI (also starts the server if down)
-orple status | stop | logs
+```sh
+diet                 # open the TUI; starts the built-in local server if needed
+diet model           # interactively change the API URL, model ID, or local model
+diet serve            # start the built-in llama.cpp server only
+diet run "prompt"    # send one prompt without opening the TUI
+diet status
+diet stop
+diet logs
 ```
 
-### Config (env)
+The default model is [Qwen3-30B-A3B-abliterated](https://huggingface.co/huihui-ai/Qwen3-30B-A3B-abliterated), loaded as a Q4_K_M GGUF from [this compatible repository](https://huggingface.co/Sowkwndms/Qwen3-30B-A3B-abliterated-Q4_K_M-GGUF). Diet keeps the requested model ID while llama.cpp loads the quantized weights. It downloads them on first launch. The local server must be available at `~/llama.cpp/build/bin/llama-server`.
 
-| var | default |
+`diet model` presents four choices: the recommended model, another Hugging Face GGUF repo, a downloaded GGUF file, or an already-running API server. It saves settings in `~/.config/diet/config`. External endpoints must be started separately. The current wizard does not configure API-key authentication, and tool calling depends on the selected server and model.
+
+## Settings
+
+Environment variables override saved settings.
+
+| Variable | Default |
 | --- | --- |
-| `ORPLECODE_API` | `http://127.0.0.1:8080/v1` |
-| `ORPLECODE_MODEL` | `qwen3-coder-30b` |
-| `ORPLECODE_VAULT` | `~/Documents/Obsidian Vault` |
-| `ORPLECODE_HOST` / `ORPLECODE_PORT` | `127.0.0.1` / `8080` |
-| `ORPLECODE_CPU_MOE` / `ORPLECODE_CTX` / `ORPLECODE_THREADS` | `40` / `32768` / `8` |
+| `DIET_API` | `http://127.0.0.1:8080/v1` |
+| `DIET_MODEL` | `huihui-ai/Qwen3-30B-A3B-abliterated` |
+| `DIET_MODEL_FILE` | `hf:Sowkwndms/Qwen3-30B-A3B-abliterated-Q4_K_M-GGUF:Q4_K_M` |
+| `DIET_VAULT` | `~/Documents/Obsidian Vault` |
+| `DIET_HOST` / `DIET_PORT` | `127.0.0.1` / `8080` |
+| `DIET_CPU_MOE` / `DIET_CTX` / `DIET_THREADS` | `40` / `24576` / `8` |
 
-The vault's `Rules.md` (if present) is always loaded as hard rules; `memory-guide.md` and the generated `catalog.md` in `~/.local/share/orplecode/` steer memory behavior.
+## Obsidian files
+
+- `diet-memory/` stores durable notes, `System.md`, `Rules.md`, the `Memory Map`, and generated category pages for graph navigation.
+- `diet-short-term/` stores context saved during conversation compaction. These notes are retrieved on demand, not automatically injected.
+- `~/.local/share/diet/catalog.md` is a compact list of memory titles loaded into the model context.
+
+Durable notes link to the Memory Map and to their category page. The Obsidian graph can show how project subsystems and remembered facts connect.
 
 ## License
 

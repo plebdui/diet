@@ -1,0 +1,20 @@
+- **Goal**: Document the project structure and key components.
+- **Progress**:
+  - ✅ Read `main.rs` and `tui.rs`.
+  - ✅ Created `docs/notes.md` with initial documentation.
+- **Next Steps**:
+  - 🔄 Review and refine the documentation.
+  - 🔄 Add more detailed notes on the TUI logic.
+  - 🔄 Consider adding a README.md if not present.
+
+Here is the state card based on the session:
+
+**Card:**
+- **Goal**: Document the project structure and key components.
+- **Progress**:
+  - ✅ Read `main.rs` and `tui.rs`.
+  - ✅ Created `docs/notes.md` with initial documentation.
+- **Next Steps**:
+  - 🔄 Review and refine the documentation.
+  - 🔄 Add more detailed notes on the TUI logic.
+  - 🔄 Consider adding a README.md if not present.

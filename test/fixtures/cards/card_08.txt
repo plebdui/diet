@@ -1,0 +1,7 @@
+L R read W write E edit B bash S list M memory ?other; +ok !err; Fn file; G goal; N note
+F1 src/file0.rs
+F2 src/file1.rs
+F3 src/file2.rs
+F4 src/file3.rs
+G fixture 8: work on the parser
+ops R F1+ | R F2+ | E F2!error: old text not found | R F3+ | B `cargo test ' tail`+ | R F4+ | R F1+ | E F1+ | R F2+ | R F3+ | B `cargo test ' tail`+ | R F4+ | E F4!error: old text not found

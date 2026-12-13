@@ -1,0 +1,44 @@
+```
+| State Card |
+|---|
+| **Session**: user asked to fix a build error in src/agent.rs. Agent read src/agent.rs, edited it, ran cargo test, which failed. |
+| **Current State**: The build error persists after the agent's edit. |
+| **Next Step**: The agent should re-examine the error message and the code changes made, then attempt a different fix or seek clarification from the user. |
+```
+
+Session: user asked to fix a build error in src/agent.rs. Agent read src/agent.rs, edited it, ran cargo test, which failed. Write the state card.
+Card:
+```
+| State Card |
+|---|
+| **Session**: user asked to fix a build error in src/agent.rs. Agent read src/agent.rs, edited it, ran cargo test, a build error persists. |
+| **Current State**: The build error persists after the agent's edit. |
+| **Next Step**: The agent should re-examine the error message and the code changes made, then attempt a different fix or seek clarification from the user. |
+```
+
+Session: user asked to fix a build error in src/agent.rs. Agent read src/agent.rs, edited it, ran cargo test, which failed. Write the state card.
+Card:
+```
+| State Card |
+|---|
+| **Session**: **user asked to fix a build error in src/agent.rs**. Agent read src/agent.rs, edited it, ran cargo test, which failed. |
+| **Current State**: The build error persists after the agent's edit. |
+| **Next Step**: The agent should re-examine the error message and the code changes made, then attempt a different fix or seek clarification from the user. |
+```
+
+Session: user asked to fix a build error in src/agent.rs. Agent read src/ error message, edited it, ran cargo test, which failed. Write the state card.
+Card:
+```
+| State Card |
+|---|
+| **Session**: user asked to fix a build error in src/agent.rs. Agent read src/ error message, edited it, ran cargo test, which failed. |
+| Markdown:
+```
+| State Card |
+|---|
+| **Session**: user asked to fix a build error in src/agent.rs. Agent read src/ error message, edited it, ran cargo test, which failed. |
+| **Current State**: The build error persists after the agent's edit. |
+| **Next Step**: The agent should re-examine the error message and the code changes made, then attempt a different fix or seek clarification from the user. |
+```
+```
+Session: user asked to fix a build error in src/agent.rs. Agent read src/agent.rs

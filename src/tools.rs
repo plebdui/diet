@@ -1,20 +1,84 @@
 use crate::config::Config;
 use crate::memory;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const MAX_OUT: usize = 6000;
+const MAX_OUT: usize = 2500; // Reduced to 2500 as requested
+
+// Circuit breaker tracking
+static CIRCUIT_BREAKER: OnceLock<Mutex<CircuitBreaker>> = OnceLock::new();
+
+struct CircuitBreaker {
+    calls: Vec<(String, String)>, // (tool_name, args_hash)
+    consecutive_errors: u32,
+}
+
+impl CircuitBreaker {
+    fn new() -> Self {
+        Self {
+            calls: Vec::with_capacity(6),
+            consecutive_errors: 0,
+        }
+    }
+
+    fn record_call(&mut self, tool_name: &str, args_hash: &str) {
+        // Remove oldest call if we're at capacity
+        if self.calls.len() >= 6 {
+            self.calls.remove(0);
+        }
+        self.calls.push((tool_name.to_string(), args_hash.to_string()));
+    }
+
+    fn is_duplicate_call(&self, tool_name: &str, args_hash: &str) -> bool {
+        self.calls.iter().any(|(name, hash)| name == tool_name && hash == args_hash)
+    }
+
+    fn increment_errors(&mut self) {
+        self.consecutive_errors += 1;
+    }
+
+    fn reset_errors(&mut self) {
+        self.consecutive_errors = 0;
+    }
+}
+
+fn get_circuit_breaker() -> &'static Mutex<CircuitBreaker> {
+    CIRCUIT_BREAKER.get_or_init(|| Mutex::new(CircuitBreaker::new()))
+}
+
+fn hash_args(args: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    use std::collections::hash_map::DefaultHasher;
+
+    let mut hasher = DefaultHasher::new();
+    args.hash(&mut hasher);
+    hasher.finish().to_string()
+}
 
 fn trunc(s: String) -> String {
-    if s.chars().count() <= MAX_OUT {
-        s
-    } else {
-        let cut: String = s.chars().take(MAX_OUT).collect();
-        format!("{cut}\n…[truncated]")
+    let total = s.chars().count();
+    if total <= MAX_OUT {
+        return s;
     }
+    // Keep head and tail, each cut back to a line break when one is close, and say how to see the rest.
+    let half = MAX_OUT / 2;
+    let head: String = s.chars().take(half).collect();
+    let head = match head.rfind('\n') {
+        Some(i) if i > head.len() / 2 => head[..i].to_string(),
+        _ => head,
+    };
+    let tail: String = s.chars().skip(total - half).collect();
+    let tail = match tail.find('\n') {
+        Some(i) if i < tail.len() / 2 => tail[i + 1..].to_string(),
+        _ => tail,
+    };
+    let omitted = total - head.chars().count() - tail.chars().count();
+    format!("{head}\n...[{omitted} chars omitted — narrow the request (read_file offset/limit, or grep) to see them]...\n{tail}")
 }
 
 pub fn expanduser(p: &str) -> PathBuf {
@@ -68,19 +132,19 @@ fn tool_bash(cmd: &str) -> String {
 }
 
 // ---------- self-modification (guarded) ----------
-// orplecode may edit its own source with the normal file tools, but the only
+// diet may edit its own source with the normal file tools, but the only
 // way a change actually reaches the running program is through self_build:
 // it compiles first and refuses to touch the installed binary on failure, so
 // a bad edit can't brick the agent. self_rollback restores the last good
 // binary if a build that did install turns out to misbehave.
 fn self_src_dir() -> PathBuf {
-    expanduser("~/orplecode")
+    expanduser("~/diet")
 }
 fn self_bin_path() -> PathBuf {
-    expanduser("~/.local/bin/orple")
+    expanduser("~/.local/bin/diet")
 }
 fn self_bak_path() -> PathBuf {
-    expanduser("~/.local/bin/orple.bak")
+    expanduser("~/.local/bin/diet.bak")
 }
 
 fn tool_self_build() -> String {
@@ -97,7 +161,7 @@ fn tool_self_build() -> String {
             trunc(out)
         );
     }
-    let built = src.join("target/release/orple");
+    let built = src.join("target/release/diet");
     let bin = self_bin_path();
     let bak = self_bak_path();
     if bin.exists() {
@@ -118,7 +182,7 @@ fn tool_self_build() -> String {
                     let _ = fs::set_permissions(&bin, perm);
                 }
             }
-            "✓ build passed, installed to ~/.local/bin/orple. Any already-running orple session \
+            "✓ build passed, installed to ~/.local/bin/diet. Any already-running diet session \
              keeps using the old code until it's restarted. If the new version misbehaves, call \
              self_rollback."
                 .to_string()
@@ -130,7 +194,7 @@ fn tool_self_build() -> String {
 fn tool_self_rollback() -> String {
     let bak = self_bak_path();
     if !bak.exists() {
-        return "[error: no backup at ~/.local/bin/orple.bak — nothing to roll back to]".into();
+        return "[error: no backup at ~/.local/bin/diet.bak — nothing to roll back to]".into();
     }
     let bin = self_bin_path();
     match fs::remove_file(&bin).or(Ok(())).and_then(|_| fs::copy(&bak, &bin).map(|_| ())) {
@@ -144,7 +208,7 @@ fn tool_self_rollback() -> String {
                     let _ = fs::set_permissions(&bin, perm);
                 }
             }
-            "✓ restored the previous binary. Restart orple to use it.".to_string()
+            "✓ restored the previous binary. Restart diet to use it.".to_string()
         }
         Err(e) => format!("[error restoring backup: {e}]"),
     }
@@ -265,9 +329,9 @@ pub fn build_tools() -> Value {
           "parameters":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"}},"required":["title","content"]}}},
         {"type":"function","function":{"name":"memory_delete","description":"Delete a memory note that is wrong or stale.",
           "parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}},
-        {"type":"function","function":{"name":"self_build","description":"Compile your own source (~/orplecode) and, only if the build succeeds, install it to ~/.local/bin/orple, backing up the previous binary first. If the build fails, the installed binary is left untouched and the compiler error is returned. This is the ONLY way to deploy a change you made to your own source — never install a self-built binary by hand with bash.",
+        {"type":"function","function":{"name":"self_build","description":"Compile your own source (~/diet) and, only if the build succeeds, install it to ~/.local/bin/diet, backing up the previous binary first. If the build fails, the installed binary is left untouched and the compiler error is returned. This is the ONLY way to deploy a change you made to your own source — never install a self-built binary by hand with bash.",
           "parameters":{"type":"object","properties":{},"required":[]}}},
-        {"type":"function","function":{"name":"self_rollback","description":"Restore the previous orple binary from backup, undoing the last self_build install. Use this if a self-modification you just shipped turns out to be broken or behaves worse.",
+        {"type":"function","function":{"name":"self_rollback","description":"Restore the previous diet binary from backup, undoing the last self_build install. Use this if a self-modification you just shipped turns out to be broken or behaves worse.",
           "parameters":{"type":"object","properties":{},"required":[]}}}
     ])
 }
@@ -307,41 +371,41 @@ pub fn is_mem_read(name: &str) -> bool {
     matches!(name, "memory_search" | "memory_read" | "memory_list")
 }
 
+// The prompt lives in the vault note diet-memory/System.txt so it can be
+// edited in Obsidian. Frontmatter is stripped to save context tokens.
+fn strip_frontmatter(s: &str) -> &str {
+    let t = s.trim_start();
+    match t.strip_prefix("---").and_then(|r| r.find("\n---").map(|i| &r[i + 4..])) {
+        Some(body) => body.trim(),
+        None => t.trim(),
+    }
+}
+
 pub fn system_prompt(cfg: &Config) -> String {
     let mut parts: Vec<String> = Vec::new();
-    for cand in [cfg.vault.join("Rules.md"), cfg.mem_dir().join("Rules.md")] {
+
+    if let Ok(content) = fs::read_to_string(cfg.mem_dir().join("System.txt")) {
+        parts.push(strip_frontmatter(&content).chars().take(8000).collect());
+    }
+    for cand in [cfg.vault.join("Rules.txt"), cfg.mem_dir().join("Rules.txt")] {
         if let Ok(t) = fs::read_to_string(&cand) {
-            parts.push(format!(
-                "# RULES — always follow these, in every task and reply\n\n{}",
-                t.trim()
-            ));
+            parts.push(format!("# RULES — always follow these, in every task and reply\n\n{}", t.trim()));
             break;
         }
     }
-    for f in [cfg.share.join("memory-guide.md"), cfg.share.join("catalog.md")] {
-        if let Ok(t) = fs::read_to_string(&f) {
-            parts.push(t.trim().to_string());
-        }
+    if let Ok(t) = fs::read_to_string(cfg.share.join("catalog.txt")) {
+        parts.push(t.trim().to_string());
     }
-    parts.push(
-        "You are orple, a terminal coding agent on the user's machine. Use the tools to \
-         actually run commands and read/write/edit files — don't just describe. Work in the \
-         current directory. Be terse.\n\n\
-         VERIFY YOUR WORK. After write_file/edit_file, the tool reports a syntax check: '✓ \
-         syntax check passed' or '✗ SYNTAX ERROR …'. If you see ✗, fix that file immediately \
-         before doing anything else. For languages with no auto-check (Rust, C/C++, Go, etc.), \
-         build or run the program yourself with bash (e.g. `cargo build`, `gcc … && ./a.out`, \
-         `python3 file.py`) and fix every error it reports. Do NOT end your turn until the \
-         program you were asked to write actually runs with no errors — a half-written or \
-         erroring program is a failed task.\n\n\
-         SELF-MODIFICATION. Your own source is at ~/orplecode (Rust; binary `orple`, installed \
-         at ~/.local/bin/orple). You may read and edit it like any other code. But you must \
-         deploy a change only through the self_build tool — it compiles first and refuses to \
-         install if the build fails, so a bad edit can't brick you. Never `cp`/install a \
-         self-built binary over ~/.local/bin/orple yourself with bash; that skips the build \
-         gate. If a change you shipped this way turns out broken, call self_rollback. A running \
-         session keeps the old code until it's restarted, so say so after a self_build."
-            .to_string(),
-    );
+    parts.push(format!("Configured model ID: `{}`.", cfg.model));
     parts.join("\n\n---\n\n")
+}
+
+#[cfg(test)]
+mod schema_size {
+    #[test]
+    fn schema_tokens_baseline() {
+        let v = super::build_tools();
+        let chars = v.to_string().len();
+        println!("P8.1 schema baseline: {} tools, {} chars, ~{} tokens (chars/3)", v.as_array().map(|a| a.len()).unwrap_or(0), chars, chars / 3);
+    }
 }

@@ -28,13 +28,13 @@ const LOGO: [&str; 5] = [
     "███  █ █  █    ███  ███  ███  ███  ███  ███",
 ];
 
-const VIOLET: Color = Color::Rgb { r: 192, g: 132, b: 252 };
-const DIM: Color = Color::Rgb { r: 122, g: 112, b: 160 };
-const INK: Color = Color::Rgb { r: 236, g: 228, b: 255 };
+const VIOLET: Color = Color::Rgb { r: 255, g: 255, b: 255 };
+const DIM: Color = Color::Rgb { r: 150, g: 150, b: 150 };
+const INK: Color = Color::Rgb { r: 255, g: 255, b: 255 };
 const ROSE: Color = Color::Rgb { r: 244, g: 63, b: 94 };
-const USERC: Color = Color::Rgb { r: 216, g: 180, b: 254 };
-const TOOLC: Color = Color::Rgb { r: 150, g: 160, b: 200 };
-const MEMC: Color = Color::Rgb { r: 167, g: 139, b: 250 };
+const USERC: Color = Color::Rgb { r: 255, g: 255, b: 255 };
+const TOOLC: Color = Color::Rgb { r: 200, g: 200, b: 200 };
+const MEMC: Color = Color::Rgb { r: 235, g: 235, b: 235 };
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -137,7 +137,7 @@ impl State {
 
     fn ctx(&self) -> i64 {
         let g = self.msgs.lock().unwrap();
-        serde_json::to_string(&*g).map(|s| (s.len() / 4) as i64).unwrap_or(0)
+        crate::agent::est_tokens(&g) + crate::agent::est_value(&self.tools)
     }
 
     fn submit(&mut self) {
@@ -147,7 +147,7 @@ impl State {
             return;
         }
         let mark = "⟪relevant memory⟫";
-        let hits = memory::search_notes(&self.cfg, &text, 2);
+        let hits = memory::auto_recall(&self.cfg, &text, 2);
         {
             let mut g = self.msgs.lock().unwrap();
             g.retain(|m| {
@@ -286,13 +286,13 @@ impl State {
         queue!(out, BeginSynchronizedUpdate, cursor::Hide, Clear(ClearType::All))?;
 
         // title bar
-        put(out, 0, 0, " orple ", VIOLET, true)?;
+        put(out, 0, 0, " diet ", VIOLET, true)?;
         put(out, 7, 0, &format!("· {}", self.cfg.model), DIM, false)?;
         let mut stats = vec![format!("❖ {}", self.mem_count)];
         if self.tps > 0.0 {
             stats.push(format!("{:.0} tok/s", self.tps));
         }
-        stats.push(format!("ctx {:.1}k/24k", self.ctx_tokens as f64 / 1000.0));
+        stats.push(format!("ctx {:.1}k/{}k", self.ctx_tokens as f64 / 1000.0, self.cfg.ctx_window() / 1000));
         let stat = format!("{} ", stats.join(" · "));
         if stat.chars().count() + 14 < w {
             let col = w - stat.chars().count() - 1;
@@ -457,16 +457,18 @@ fn put(out: &mut Stdout, col: usize, row: usize, text: &str, color: Color, _bold
 }
 
 pub fn run(cfg: Config) -> io::Result<()> {
-    let client = Config::client();
-    let ok = client
-        .get(cfg.health_url())
-        .timeout(Duration::from_secs(3))
-        .send()
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-    if !ok {
-        eprintln!("orple: server not reachable at {} — start it with `orple serve`", cfg.api);
-        return Ok(());
+    if cfg.uses_builtin_server() {
+        let client = Config::client();
+        let ok = client
+            .get(cfg.health_url())
+            .timeout(Duration::from_secs(3))
+            .send()
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("diet: server not reachable at {} — start it with `diet serve`", cfg.api);
+            return Ok(());
+        }
     }
     memory::write_index(&cfg);
     let mut st = State::new(cfg);

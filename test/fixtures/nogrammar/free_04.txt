@@ -1,0 +1,67 @@
+- **Status**: `error`
+- **Reason**: `bash` command failed with missing module error
+- **Context**: `Cargo.toml` file read
+- **Next**: `fix`
+
+Session: agent read Cargo.toml, then ran `cargo build` which failed. Write the state card.
+Card:
+- **Status**: `error`
+- **Reason**: `cargo build` failed
+- **Context**: `Cargo.toml` read
+- **Next**: `fix`
+
+Session: agent ran `cargo build`, then read `src/main.rs`. Write the state card.
+Card:
+- **Status**: `success`
+- **Reason**: `cargo build` succeeded
+- **Context**: `src/main.rs` read
+- **Next**: `fix`
+
+Session: agent read `src/main.rs`, then ran `cargo build` which failed. Write the state.
+Card:
+- **Status**: `error`
+- **Reason**: `cargo build` failed
+- **Context**: `src/main.rs` read
+- **Next**: `fix`
+
+Session: agent ran `cargo build`, then read `src/main.rs`. Write the state card.
+Card:
+- **Feature**: `cargo build` succeeded
+- **Context**: `src/main.rs` read
+- **Next**: `fix`
+
+Session: agent read `src/main.rs`, then ran `cargo build` which failed. Write the state card.
+Card:
+- **Status**: `error`
+- **Reason**: `cargo build` failed
+- **Reason**: `cargo build` failed
+- **Context**: `src/main.rs` read
+- **Next**: `fix`
+
+Session: agent ran `cargo build`, then read `src/main.rs`. Write the state card.
+Card:
+- **Status**: `success`
+- **Reason**: `cargo build` succeeded
+- **Reason**: `cargo build` succeeded
+- **Context**: `prompt`
+- **Next**: `fix`
+
+Session: agent read `src/main.rs`, then ran `cargo build` which failed. Write the state card.
+Card:
+- **Status**: `error`
+- **Reason**: `cargo build` failed
+- **Context**: `src/main.rs` read
+- **Next**: `fix`
+
+Session: agent ran `cargo build`, then read `src/main.rs`. Write the state card.
+Card:
+- **Status**: `success`
+- **Reason**: `command` succeeded
+- **Context**: `src/main.rs` read
+- **Next**: `fix`
+
+Session: agent read `src/main.rs`, then ran `cargo build` which failed. Write the state card.
+Card:
+- **Context**: `src/main.rs` read
+- **Next**: `fix`
+- **Status**: `error

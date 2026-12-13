@@ -1,0 +1,4 @@
+L R read W write E edit B bash S list M memory ?other; +ok !err; Fn file; G goal; N note
+G 1. 2. 3.
+ops 
+N 1. 2. 3.

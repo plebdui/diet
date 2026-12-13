@@ -1,0 +1,4 @@
+L R read W write E edit B bash S list M memory ?other; +ok !err; Fn file; G goal; N note
+G  Create docs/notes.md with a summary of the project structure and key components.
+ops 
+N  docs/notes.md

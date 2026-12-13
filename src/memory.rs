@@ -21,6 +21,10 @@ pub struct Note {
     pub description: String,
     pub body: String,
     pub text: String,
+    pub summary: String,
+    pub salience: f32,
+    pub recall_count: i32,
+    pub last_recalled: String,
 }
 
 // ---------- dates (no chrono) ----------
@@ -85,6 +89,10 @@ fn clean_category(cat: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn category_title(cat: &str) -> String {
+    format!("Category - {}", fname(cat))
+}
+
 // ---------- parsing ----------
 pub fn parse(path: &Path) -> std::io::Result<Note> {
     let text = fs::read_to_string(path)?;
@@ -116,6 +124,15 @@ pub fn parse(path: &Path) -> std::io::Result<Note> {
             break;
         }
     }
+
+    // Parse frontmatter fields with defaults
+    let summary = meta.get("summary").cloned().unwrap_or_default();
+    let salience_str = meta.get("salience").cloned().unwrap_or("0.5".to_string());
+    let salience = salience_str.parse::<f32>().unwrap_or(0.5);
+    let recall_count_str = meta.get("recall_count").cloned().unwrap_or("0".to_string());
+    let recall_count = recall_count_str.parse::<i32>().unwrap_or(0);
+    let last_recalled = meta.get("last_recalled").cloned().unwrap_or_default();
+
     Ok(Note {
         path: path.to_path_buf(),
         slug: stem,
@@ -127,7 +144,92 @@ pub fn parse(path: &Path) -> std::io::Result<Note> {
         description,
         body: body.trim().to_string(),
         text,
+        summary,
+        salience,
+        recall_count,
+        last_recalled,
     })
+}
+
+// Parse wikilinks from body text
+pub fn parse_wikilinks(body: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let re = regex::Regex::new(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]").unwrap();
+    for cap in re.captures_iter(body) {
+        links.push(cap[1].to_string());
+    }
+    links
+}
+
+// Get associated memories for a note
+pub fn get_associated_memories(cfg: &Config, note: &Note, max_chars: usize) -> String {
+    let mut associated_text = String::new();
+    let mut total_chars = 0;
+
+    // Parse wikilinks from the note body
+    let links = parse_wikilinks(&note.body);
+
+    // Look up up to 2 linked notes
+    let mut linked_notes = Vec::new();
+    for link in links.into_iter().take(2) {
+        if let Some(associated_note) = find(cfg, &link) {
+            linked_notes.push(associated_note);
+        }
+    }
+
+    // Add associated memories block
+    if !linked_notes.is_empty() {
+        associated_text.push_str("\n\nAssociated Memories:\n");
+        for note in linked_notes {
+            // Use summary if available, otherwise first 200 chars
+            let content = if !note.summary.is_empty() {
+                note.summary.clone()
+            } else {
+                note.body.chars().take(200).collect::<String>()
+            };
+
+            // Check if we have space for this content
+            let content_len = content.len() + 20; // +20 for formatting
+            if total_chars + content_len > max_chars {
+                break;
+            }
+
+            associated_text.push_str(&format!("- {}\n", content));
+            total_chars += content_len;
+        }
+    }
+
+    associated_text
+}
+
+// Update note with recall stats
+pub fn update_recall_stats(cfg: &Config, note: &Note) -> Note {
+    let mut updated_note = note.clone();
+    updated_note.recall_count += 1;
+    updated_note.salience = (updated_note.salience + 0.05).min(1.0); // Boost salience by 0.05, capped at 1.0
+    updated_note.last_recalled = today();
+
+    // Update the note file with new stats
+    update_note_file(cfg, &updated_note);
+
+    updated_note
+}
+
+// Update the note file with new frontmatter values
+fn update_note_file(cfg: &Config, note: &Note) -> std::io::Result<()> {
+    let mut frontmatter = String::new();
+    frontmatter.push_str("---\n");
+    frontmatter.push_str(&format!("title: {}\n", note.title));
+    if !note.summary.is_empty() {
+        frontmatter.push_str(&format!("summary: {}\n", note.summary));
+    }
+    frontmatter.push_str(&format!("salience: {}\n", note.salience));
+    frontmatter.push_str(&format!("recall_count: {}\n", note.recall_count));
+    frontmatter.push_str(&format!("last_recalled: {}\n", note.last_recalled));
+    frontmatter.push_str("---\n\n");
+
+    let content = format!("{}\n{}", frontmatter, note.body);
+    fs::write(&note.path, content)
 }
 
 type Cache = Mutex<HashMap<PathBuf, (SystemTime, Note)>>;
@@ -146,7 +248,7 @@ pub fn st_notes(cfg: &Config) -> Vec<Note> {
 }
 fn notes_in(_cfg: &Config, dir: &Path) -> Vec<Note> {
     let _ = fs::create_dir_all(dir);
-    let skip = ["_index.md", "catalog.md", "Rules.md", &format!("{HUB_TITLE}.md")]
+    let skip = ["_index.txt", "catalog.txt", "Rules.txt", &format!("{HUB_TITLE}.txt")]
         .map(|s| s.to_string());
     let mut out = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
@@ -159,7 +261,12 @@ fn notes_in(_cfg: &Config, dir: &Path) -> Vec<Note> {
     let mut c = cache().lock().unwrap();
     for path in names {
         let fname_s = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-        if !fname_s.ends_with(".md") || skip.contains(&fname_s) {
+        if !fname_s.ends_with(".txt") || skip.contains(&fname_s) {
+            continue;
+        }
+        if fname_s.starts_with("Category - ")
+            && fs::read_to_string(&path).map(|s| s.contains("diet-generated-category: true")).unwrap_or(false)
+        {
             continue;
         }
         let mt = match fs::metadata(&path).and_then(|m| m.modified()) {
@@ -242,6 +349,17 @@ pub fn find_similar(cfg: &Config, title: &str, content: &str) -> Option<(Note, &
 }
 
 // ---------- ranked search ----------
+// Automatic per-message recall. Off by default: the notes it found were mostly the system
+// prompt notes already loaded every request. The memory_search tool is unaffected.
+// Set DIET_RECALL=1 to turn it back on.
+pub fn auto_recall(cfg: &Config, query: &str, limit: usize) -> Vec<Note> {
+    if std::env::var("DIET_RECALL").map(|v| v == "1").unwrap_or(false) {
+        search_notes(cfg, query, limit)
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn search_notes(cfg: &Config, query: &str, limit: usize) -> Vec<Note> {
     let raw = query.to_lowercase();
     // Keep only meaningful query terms: 3+ chars and not a common stopword.
@@ -340,13 +458,13 @@ pub fn write_note(
 ) -> PathBuf {
     let path = path_override
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| cfg.mem_dir().join(format!("{}.md", fname(title))));
+        .unwrap_or_else(|| cfg.mem_dir().join(format!("{}.txt", fname(title))));
     let tags = as_list(tags);
     let category = clean_category(category);
     let related = as_list(related);
-    let mut taglist = vec!["orplecode-memory".to_string()];
+    let mut taglist = vec!["diet-memory".to_string()];
     for t in tags {
-        if t != "orplecode-memory" {
+        if t != "diet-memory" {
             taglist.push(t);
         }
     }
@@ -369,7 +487,7 @@ pub fn write_note(
     }
     let mut backlinks = format!("Part of [[{HUB_TITLE}]]");
     if !category.is_empty() {
-        backlinks.push_str(&format!(" · {category}"));
+        backlinks.push_str(&format!(" · [[{}]]", category_title(&category)));
     }
     out.push_str(&backlinks);
     out.push('\n');
@@ -382,14 +500,29 @@ pub fn write_note(
 // Trimmed-out context is parked here so the live window stays small but nothing
 // is lost: it lands in the Obsidian vault and the agent can memory_read it back.
 // Excluded from auto-recall (see search_notes) so it doesn't crowd the window.
+const ROTATE_AT: usize = 200 * 1024;
+const ROTATE_KEEP: usize = 64 * 1024;
+
 pub fn offload_working(cfg: &Config, content: &str) -> String {
-    let path = cfg.st_dir().join(format!("{}.md", fname(WORKING_TITLE)));
+    let path = cfg.st_dir().join(format!("{}.txt", fname(WORKING_TITLE)));
     let _ = fs::create_dir_all(cfg.st_dir());
     let snippet: String = content.chars().take(8000).collect();
     let entry = format!("\n\n_{}_\n```\n{}\n```\n", today(), snippet);
     if path.exists() {
         if let Ok(mut existing) = fs::read_to_string(&path) {
             existing.push_str(&entry);
+            // Rotate: past 200 KB keep only the newest 64 KB, cut at an entry boundary.
+            if existing.len() > ROTATE_AT {
+                let mut cut = existing.len() - ROTATE_KEEP;
+                while !existing.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                let kept = match existing[cut..].find("\n\n_") {
+                    Some(i) => &existing[cut + i..],
+                    None => &existing[cut..],
+                };
+                existing = format!("[older working memory rotated out]{kept}");
+            }
             let _ = fs::write(&path, existing);
             return WORKING_TITLE.to_string();
         }
@@ -510,15 +643,15 @@ pub fn write_index(cfg: &Config) {
     let notes = all_notes(cfg);
     // rich hub (Obsidian + graph)
     let mut hub = String::new();
-    hub.push_str("---\ntags: [orplecode-memory, hub]\n");
+    hub.push_str("---\ntags: [diet-memory, hub]\n");
     hub.push_str(&format!("updated: {}\n---\n\n", today()));
     hub.push_str(&format!("# {HUB_TITLE}\n\n"));
-    hub.push_str("Memories saved by orplecode. The graph centers on this note: every memory links back here and into its category.\n\n");
+    hub.push_str("Memories saved by diet. The graph centers on this note: every memory links back here and into its category.\n\n");
     if notes.is_empty() {
         hub.push_str("_(No memories saved yet.)_\n");
     } else {
         for (cat, ns) in grouped(&notes) {
-            hub.push_str(&format!("## {cat}\n"));
+            hub.push_str(&format!("## [[{}]]\n", category_title(&cat)));
             for n in ns {
                 let d = if n.description.is_empty() { String::new() } else { format!(" — {}", n.description) };
                 hub.push_str(&format!("- [[{}]]{d}\n", n.title));
@@ -527,7 +660,33 @@ pub fn write_index(cfg: &Config) {
         }
     }
     let _ = fs::create_dir_all(cfg.mem_dir());
-    let _ = fs::write(cfg.mem_dir().join(format!("{HUB_TITLE}.md")), hub);
+    let _ = fs::write(cfg.mem_dir().join(format!("{HUB_TITLE}.txt")), hub);
+
+    // Obsidian graph nodes for categories make the map navigable by topic.
+    let mut active_categories = Vec::new();
+    for (category, category_notes) in grouped(&notes) {
+        let title = category_title(&category);
+        let path = cfg.mem_dir().join(format!("{}.txt", fname(&title)));
+        active_categories.push(path.clone());
+        let mut page = format!(
+            "---\ntags: [diet-memory, category]\ndiet-generated-category: true\n---\n\n# {title}\n\nNotes filed under **{category}**.\n\n"
+        );
+        for note in category_notes {
+            page.push_str(&format!("- [[{}]]\n", note.title));
+        }
+        page.push_str(&format!("\nPart of [[{HUB_TITLE}]]\n"));
+        let _ = fs::write(path, page);
+    }
+    if let Ok(entries) = fs::read_dir(cfg.mem_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_category = path.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("Category - ") && n.ends_with(".txt")).unwrap_or(false);
+            if is_category && !active_categories.contains(&path) {
+                let generated = fs::read_to_string(&path).map(|s| s.contains("diet-generated-category: true")).unwrap_or(false);
+                if generated { let _ = fs::remove_file(path); }
+            }
+        }
+    }
 
     // lean catalog (loaded into context)
     let mut cat = String::new();
@@ -544,5 +703,25 @@ pub fn write_index(cfg: &Config) {
             cat.push('\n');
         }
     }
-    let _ = fs::write(cfg.share.join("catalog.md"), cat);
+    let _ = fs::write(cfg.share.join("catalog.txt"), cat);
+}
+
+#[cfg(test)]
+mod rotate_tests {
+    use super::*;
+
+    #[test]
+    fn working_log_rotates_past_threshold_and_keeps_newest() {
+        let dir = std::env::temp_dir().join("diet_rotate_test");
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = Config { api: String::new(), model: String::new(), vault: dir.clone(), share: dir.clone(), model_file: String::new(), ctx: 27648 };
+        let big = "x".repeat(7000);
+        for i in 0..60 {
+            offload_working(&cfg, &format!("entry {i} {big}"));
+        }
+        let text = fs::read_to_string(cfg.st_dir().join(format!("{}.txt", fname(WORKING_TITLE)))).unwrap();
+        assert!(text.len() <= ROTATE_AT + 8000, "log grew to {}", text.len());
+        assert!(text.contains("entry 59"));
+        assert!(!text.contains("entry 0 "));
+    }
 }

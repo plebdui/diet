@@ -1,0 +1,27 @@
+# Compaction card grammar. Spec: docs/card-spec.md. Parser: src/card.rs.
+root ::= legend "\n" files goal "\n" (constraintline "\n")? opsline "\n" (note "\n")?
+
+constraintline ::= "C " [^\n]*
+
+legend ::= "L R read W write E edit B bash S list M memory ?other; +ok !err; Fn file; G goal; N note"
+
+files ::= ("F" [1-9] [0-9]* " " [^\n]+ "\n")*
+
+goal ::= "G " [^\n]*
+
+opsline ::= "ops " (op (" | " op)*)?
+
+# each op code takes only the target type the spec allows
+op ::= fileop | cmdop | titleop | otherop
+fileop ::= [RWES] (" " fileref)? status
+cmdop ::= "B" (" " cmdref)? status
+titleop ::= "M" (" " titleref)? status
+otherop ::= "?" status
+
+fileref ::= "F" [1-9] [0-9]*
+cmdref ::= "`" [^`\n|]* "`"
+titleref ::= "\"" [^"\n|]* "\""
+
+status ::= "+" | "!" [^\n|]*
+
+note ::= "N " [^\n]*

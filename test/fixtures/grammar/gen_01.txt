@@ -1,0 +1,4 @@
+L R read W write E edit B bash S list M memory ?other; +ok !err; Fn file; G goal; N note
+G  Fix build error in src/agent.rs
+ops 
+N  src/agent.rs:100-105: The `run()` method is missing a return type annotation.

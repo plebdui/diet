@@ -1,0 +1,4 @@
+L R read W write E edit B bash S list M memory ?other; +ok !err; Fn file; G goal; N note
+G  Fix missing module in Cargo.toml
+ops 
+N  The agent ran a bash command that printed a long error about missing module, then read Cargo.toml.
