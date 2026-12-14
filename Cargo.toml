@@ -2,7 +2,7 @@
 name = "diet"
 version = "1.0.0"
 edition = "2021"
-description = "Native terminal coding agent for a local llama.cpp server, with Obsidian long-term memory"
+description = "Native terminal coding agent for a local llama.cpp server, with plain-text long-term memory"
 license = "MIT"
 
 [[bin]]

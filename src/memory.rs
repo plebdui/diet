@@ -77,7 +77,7 @@ pub fn fname(title: &str) -> String {
 }
 
 fn clean_category(cat: &str) -> String {
-    // strip Obsidian-illegal chars from category names
+    // strip characters that are illegal in file names
     let mut s = String::new();
     for ch in cat.chars() {
         if ":#|^[]".contains(ch) {
@@ -498,7 +498,7 @@ pub fn write_note(
 
 // ---------- session working memory (compaction target) ----------
 // Trimmed-out context is parked here so the live window stays small but nothing
-// is lost: it lands in the Obsidian vault and the agent can memory_read it back.
+// is lost: it lands in the notes folder and the agent can memory_read it back.
 // Excluded from auto-recall (see search_notes) so it doesn't crowd the window.
 const ROTATE_AT: usize = 200 * 1024;
 const ROTATE_KEEP: usize = 64 * 1024;
@@ -641,7 +641,7 @@ fn grouped(notes: &[Note]) -> Vec<(String, Vec<&Note>)> {
 
 pub fn write_index(cfg: &Config) {
     let notes = all_notes(cfg);
-    // rich hub (Obsidian + graph)
+    // hub note linking every category
     let mut hub = String::new();
     hub.push_str("---\ntags: [diet-memory, hub]\n");
     hub.push_str(&format!("updated: {}\n---\n\n", today()));
@@ -662,7 +662,7 @@ pub fn write_index(cfg: &Config) {
     let _ = fs::create_dir_all(cfg.mem_dir());
     let _ = fs::write(cfg.mem_dir().join(format!("{HUB_TITLE}.txt")), hub);
 
-    // Obsidian graph nodes for categories make the map navigable by topic.
+    // category notes make the map navigable by topic.
     let mut active_categories = Vec::new();
     for (category, category_notes) in grouped(&notes) {
         let title = category_title(&category);

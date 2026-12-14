@@ -444,7 +444,7 @@ pub fn is_mem_read(name: &str) -> bool {
 }
 
 // The prompt lives in the vault note diet-memory/System.txt so it can be
-// edited in Obsidian. Frontmatter is stripped to save context tokens.
+// edited by hand. Frontmatter is stripped to save context tokens.
 fn strip_frontmatter(s: &str) -> &str {
     let t = s.trim_start();
     match t.strip_prefix("---").and_then(|r| r.find("\n---").map(|i| &r[i + 4..])) {
